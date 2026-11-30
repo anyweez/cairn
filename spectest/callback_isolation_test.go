@@ -92,8 +92,9 @@ func TestAModelThatSortsTheStateItIsHandedDoesNotChangeTheRun(t *testing.T) {
 }
 
 // A model's Step receives the model's own state. Writing through it must not
-// stick when the step refuses, since a refusal leaves the state where it was.
-func TestAModelStepThatSortsTheStateItIsHandedDoesNotChangeLaterSteps(t *testing.T) {
+// stick when the step refuses, since a refusal leaves the state where it was
+// and the same step's comparison reads it back.
+func TestAModelStepThatSortsTheStateItIsHandedDoesNotChangeTheModelState(t *testing.T) {
 	rule := spec.Rule{ID: "ZR2", Kind: spec.Refines, Status: spec.Established,
 		Statement: "The implementation disagrees with the model."}
 	m := spectest.Machine[isolatedState, isolatedMsg, int, struct{}, struct{}]{
@@ -113,7 +114,7 @@ func TestAModelStepThatSortsTheStateItIsHandedDoesNotChangeLaterSteps(t *testing
 				Step: func(ms isolatedState, _ isolatedMsg) (isolatedState, int, *cairn.Refusal) {
 					// Sort to inspect the order, then refuse. A refusal does not
 					// advance the model, so a write kept here is a write into the
-					// state the comparison and the next step read.
+					// state this step's comparison reads back.
 					slices.Sort(ms.Items)
 					return ms, 0, &cairn.Refusal{Code: "no"}
 				},
