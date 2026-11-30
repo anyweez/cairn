@@ -678,6 +678,119 @@ func init() { codec.Register[Other](Events, "narrow.other", 1) }
 	}
 }
 
+// The two sides of a file's constraint matter even when only one side has a
+// file. A MarshalJSON declared in a linux-only file makes a stored type a
+// string on linux and an object elsewhere, with no file declaring the
+// elsewhere. A search that reads only the files this host excludes records the
+// method's shape on a linux host and refuses the tree on any other, so one
+// correct-looking tree produces a manifest on one host and an error on the
+// next. Both hosts read both sides, and both refuse.
+func TestAValueOneSideOfAFileDecidesIsRefusedOnEveryHost(t *testing.T) {
+	dir := writeModule(t, `module example.com/marshalone
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"events.go": `package marshalone
+
+import "github.com/anyweez/cairn/codec"
+
+type Event interface{ isEvent() }
+
+type Stamp struct {
+	Raw string ` + "`json:\"raw\"`" + `
+}
+
+func (Stamp) isEvent() {}
+
+func Codecs() *codec.Codec[Event] {
+	c := codec.New[Event]()
+	codec.Register[Stamp](c, "marshalone.recorded", 1)
+	return c
+}
+`,
+		"marshal_linux.go": `//go:build linux
+
+package marshalone
+
+func (Stamp) MarshalJSON() ([]byte, error) { return []byte("\"stamp\""), nil }
+`,
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("extracting for %s recorded one build's shape for a type whose method set depends on the build", goos)
+		}
+		for _, want := range []string{"Stamp", "marshal_linux.go"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("refusing on %s does not name %s: %v", goos, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+}
+
+// A rule's fields are constants too, and a constant can be declared once per
+// platform: one declaration is then two different rules. A rule records no
+// build in the manifest, so both hosts must refuse rather than record the one
+// their build resolved.
+func TestARuleWhoseFieldsComeFromPlatformConstantsIsRefusedOnEveryHost(t *testing.T) {
+	dir := writeModule(t, `module example.com/platformrule
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"rules.go": `package platformrule
+
+import "github.com/anyweez/cairn/spec"
+
+var Open = spec.Rule{ID: "R1", Kind: spec.Can, Status: spec.Proposed, Statement: start}
+`,
+		"start_linux.go": `//go:build linux
+
+package platformrule
+
+const start = "opening on linux"
+`,
+		"start_other.go": `//go:build !linux
+
+package platformrule
+
+const start = "opening elsewhere"
+`,
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("extracting for %s recorded one build's statement for a rule whose constant is declared per platform", goos)
+		}
+		for _, want := range []string{"R1", "start_linux.go", "start_other.go"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("refusing on %s does not name %s: %v", goos, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+}
+
 func mustRepoRoot(t *testing.T) string {
 	t.Helper()
 	root, err := filepath.Abs("../..")

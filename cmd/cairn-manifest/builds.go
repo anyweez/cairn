@@ -61,12 +61,86 @@ func (c buildContext) selects(path string) bool {
 // that uses a constrained sibling's declaration type-checks only where that
 // sibling is read too.
 func (x *extractor) readBuilds(dir string, patterns []string) {
+	// The files this host's build read. Each one's package also needs a
+	// reading from the other side of the file's constraint: a stored shape or
+	// a table can depend on what another build leaves out, and nothing unread
+	// leads the search there.
+	host := make([]string, 0, len(x.seen))
+	for path := range x.seen {
+		host = append(host, path)
+	}
+	slices.Sort(host)
 	for _, path := range x.unread(dir, patterns) {
 		if x.seen[path] {
 			continue
 		}
 		x.readInBuild(dir, path)
 	}
+	for _, path := range host {
+		// A test file declares nothing the manifest records as a shape, a
+		// rule's fields or a table's edges, so it has no other side to read.
+		if !x.seen[path] || fileBuild(path) == "" || strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		x.readOtherSide(dir, path)
+	}
+}
+
+// readOtherSide reads the package of a constrained file the inherited build
+// included in a build that leaves it out, so a value the file decides is
+// compared with the value a build without it gives. Without this the two sides
+// of a file's constraint are read only when the file is the one this host
+// leaves out, and a method set or an array length that only one side has would
+// be recorded exactly where this host happens to sit.
+//
+// It is best effort: a package that needs the file to type-check cannot be read
+// without it, and the file's own build has already given the answer the search
+// can state. What the load does read is a second rendering to compare.
+func (x *extractor) readOtherSide(dir, path string) {
+	pkgDir := filepath.Dir(path)
+	rel, err := filepath.Rel(dir, pkgDir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return
+	}
+	pattern := "."
+	if rel != "." {
+		pattern = "./" + filepath.ToSlash(rel)
+	}
+	overlay, cleanup, err := hideOverlay(otherPackage(path))
+	if err != nil {
+		return
+	}
+	defer cleanup()
+	for _, ctx := range excludingContexts(path) {
+		key := ctx.key() + " " + pkgDir + " without " + path
+		if x.otherSides[key] {
+			continue
+		}
+		x.otherSides[key] = true
+		if x.loadBuild(dir, ctx, pattern, overlay) != nil {
+			continue // this build cannot read the package; another side may
+		}
+		return
+	}
+}
+
+// excludingContexts lists builds that leave path out, the pair the toolchain
+// lists first. The host is tried last, so every host reads the same other side
+// and one tree is compared against the same builds wherever it is extracted.
+func excludingContexts(path string) []buildContext {
+	pairs := platformPairs()
+	var out []buildContext
+	for _, pair := range pairs[1:] {
+		c := buildContext{goos: pair[0], goarch: pair[1]}
+		if !c.selects(path) {
+			out = append(out, c)
+		}
+	}
+	c := buildContext{goos: pairs[0][0], goarch: pairs[0][1]}
+	if !c.selects(path) {
+		out = append(out, c)
+	}
+	return out
 }
 
 // unread lists the files the module has that no load has read: the packages'

@@ -397,13 +397,18 @@ error naming the file and its constraint. A module whose every file is behind a
 constraint this host's build does not select is read the same way, rather than
 refused as empty.
 
-A stored type's *shape* is the module's too, not the host's. A type declared
-once per platform — a field type with one representation under `//go:build
-linux` and another elsewhere, or the stored type itself declared that way — has
-one shape per build, and the manifest records no build for a shape. So the tool
-refuses it with an error naming the type and the declarations that disagree,
-rather than committing whichever one this host resolved. Two declarations that
-render the same shape are one shape and are read normally.
+A stored type's *shape* is the module's too, not the host's. Every build that
+reads a type a stored shape resolves through renders that type — including a
+build that leaves out a file this host's build includes — and the tool compares
+the renderings. A type declared once per platform has one shape per build; so
+does a type declared once whose field's type has a `MarshalJSON`, or whose array
+length comes from a constant, declared only in one platform's file. The
+manifest records no build for a shape, so the tool refuses any difference with
+an error naming the type and the files the builds read, rather than committing
+whichever one this host resolved. A shape is the fields in the order they are
+declared: two builds that render the same fields in a different order are two
+shapes to the manifest and are refused, though `-base` still treats the order as
+insignificant because decoding does.
 
 A registration or an upcaster written in a constrained file carries that
 constraint into the manifest, so the manifest says which builds can decode the
@@ -415,7 +420,11 @@ one name. Moving one from one platform's file to another's changes no name,
 version or shape, but it takes the code path away from a build that already
 stored entries, so `-base` reports it. Two tables declared under one name are
 refused rather than listed twice: a table records no build, so the manifest
-could not say which build declares which.
+could not say which build declares which. A table declared once whose edge
+values come from constants a build constraint selects is refused the same way,
+naming the files the builds read differently; so is a rule whose ID, statement
+or enum comes from such a constant. Neither a rule nor a table records a build,
+so neither can state two of anything.
 
 Each of these must be stated with constants. A rule, table or registration
 the tool can't read exactly is an error, not a guess. So is a registration
