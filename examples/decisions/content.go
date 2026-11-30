@@ -29,20 +29,26 @@ type Content struct {
 	ids   map[string]Member
 
 	// owner records what names each row of text: the slot the state names it
-	// under, and the member whose request stored it. Both are how a row is
-	// found again; see Delete and Forget.
+	// under, the member whose request stored it, and its order among the rows
+	// of that slot. All three are how a row is found again; see Delete and
+	// Forget.
 	owner map[Ref]rowOwner
+	// seq counts the rows stored for a slot, so release can tell the row a
+	// state names from the older rows it replaced.
+	seq uint64
 	// held is the member row each request using it is holding, so a name
 	// minted for a request that records nothing is released when the last
 	// request holding it finishes.
 	held map[Member]*memberHold
 }
 
-// rowOwner is what names a row of text: the slot whose state names it, and the
-// member whose request stored it.
+// rowOwner is what names a row of text: the slot whose state names it, the
+// member whose request stored it, and a sequence that orders it against the
+// other rows of the slot. A later request stores a higher sequence.
 type rowOwner struct {
 	slot   string
 	member Member
+	seq    uint64
 }
 
 // memberHold is one member mapping while requests are using it. A row no
@@ -92,7 +98,8 @@ func (c *Content) put(slot string, by Member, text string) Ref {
 	ref := Ref(c.newID("t-"))
 	c.text[ref] = text
 	if slot != "" {
-		c.owner[ref] = rowOwner{slot: slot, member: by}
+		c.seq++
+		c.owner[ref] = rowOwner{slot: slot, member: by, seq: c.seq}
 	}
 	return ref
 }
@@ -126,9 +133,11 @@ func (c *Content) IndexedText(title, rationale Ref) string {
 // ledger's entries still name the refs and the stream still loads and
 // verifies, because it never held what was deleted.
 //
-// A ref minted for a slot releases every row that slot has held — the old
+// The newest row of a slot releases the rows that slot replaced — the old
 // question an edit replaced, the earlier body a member overwrote — so deleting
 // the row a decision's current state names erases the text it superseded too.
+// Deleting an older row releases only that row: a later row was not replaced by
+// it, and may be another member's text that the current state still names.
 func (c *Content) Delete(refs ...Ref) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -137,8 +146,10 @@ func (c *Content) Delete(refs ...Ref) {
 	}
 }
 
-// release deletes ref and, when it belongs to a slot, every row that slot
-// holds. c.mu must be held.
+// release deletes ref and, when ref is the newest row of a slot, the older
+// rows that slot replaced. A row a later request stored replaces ref rather
+// than being replaced by it, so it is left for whoever the state names to
+// erase. c.mu must be held.
 func (c *Content) release(ref Ref) {
 	if ref == "" {
 		return
@@ -148,6 +159,13 @@ func (c *Content) release(ref Ref) {
 	delete(c.owner, ref)
 	if !ok || owner.slot == "" {
 		return
+	}
+	for _, o := range c.owner {
+		if o.slot == owner.slot && o.seq > owner.seq {
+			// ref was replaced, so it is not the row a state can name; the
+			// rows it superseded are still this later row's to release.
+			return
+		}
 	}
 	for other, o := range c.owner {
 		if o.slot == owner.slot {
