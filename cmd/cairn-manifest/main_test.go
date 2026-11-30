@@ -605,6 +605,10 @@ func TestIncompatible(t *testing.T) {
 		// looks renamed on its own, so the old sum has to be judged whole.
 		{"renamed with a codec moved to another sum", []Codec{{Sum: "x.Event", Name: "x.happened", Version: 1, Fields: v1}, {Sum: "x.Event", Name: "x.other", Version: 1, Fields: v1}}, []Codec{{Sum: "x.Admin", Name: "x.other", Version: 1, Fields: v1}, {Sum: "x.Events", Name: "x.happened", Version: 1, Fields: v1}}, "split across"},
 		{"renamed into one sum", []Codec{{Sum: "x.Event", Name: "x.happened", Version: 1, Fields: v1}, {Sum: "x.Event", Name: "x.other", Version: 1, Fields: v1}}, []Codec{{Sum: "x.Events", Name: "x.happened", Version: 1, Fields: v1}, {Sum: "x.Events", Name: "x.other", Version: 1, Fields: v1}}, ""},
+		// Folding a sum into one the base already declared deletes the sum the
+		// entries were stored through; the target sum's presence in the base is
+		// what tells it from a rename.
+		{"merged into a sum the base declares", []Codec{{Sum: "x.Event", Name: "x.happened", Version: 1, Fields: v1}, {Sum: "x.Admin", Name: "x.other", Version: 1, Fields: v1}}, []Codec{{Sum: "x.Admin", Name: "x.happened", Version: 1, Fields: v1}, {Sum: "x.Admin", Name: "x.other", Version: 1, Fields: v1}}, "a sum the base already declares"},
 		{"went back", []Codec{codec(2, v2, 1)}, []Codec{codec(1, v1)}, "went back from version 2 to 1"},
 		{"reshaped", []Codec{codec(1, v1)}, []Codec{codec(1, v2)}, "changed shape without a version bump"},
 		{"no upcaster", []Codec{codec(1, v1)}, []Codec{codec(3, v2, 2)}, "no upcaster from version 1"},

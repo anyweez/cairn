@@ -194,8 +194,10 @@ func Incompatible(old, m *Manifest) []string {
 		sumsNow[c.Sum] = true
 	}
 	base := map[string]bool{}
+	baseSums := map[string]bool{}
 	for _, c := range old.Codecs {
 		base[c.key()] = true
+		baseSums[c.Sum] = true
 	}
 	// renamedInto records, for each old sum this manifest no longer declares,
 	// the sums its codecs would be paired with by name. A rename carries every
@@ -239,19 +241,21 @@ func Incompatible(old, m *Manifest) []string {
 			// name, so they can't be read.
 			//
 			// A sum that is gone was renamed only if every codec of it landed
-			// in one new sum. If they were split across several, the sum the
-			// entries were stored through is gone and no new sum holds all of
-			// them, so they can't be read either -- renamedInto says which.
+			// in one sum the base did not declare. If they were split across
+			// several, or folded into a sum the base already declared, then the
+			// sum the entries were stored through is gone and no re-spelling
+			// replaced it, so they can't be read either -- renamedInto says
+			// which sums its codecs went to.
 			same := byName[was.Name]
 			candidate := len(same) == 1 && !base[same[0].key()]
 			switch {
 			case candidate && sumsNow[was.Sum]:
 				problems = append(problems, fmt.Sprintf("%s moved from sum %s to %s, so the codec it left can no longer decode the entries it stored", was.Name, was.Sum, same[0].Sum))
 				continue
-			case candidate && len(renamedInto[was.Sum]) > 1:
+			case candidate && (len(renamedInto[was.Sum]) > 1 || baseSums[same[0].Sum]):
 				if !splitReported[was.Sum] {
 					splitReported[was.Sum] = true
-					problems = append(problems, describeRenameAndMove(was.Sum, renamedInto[was.Sum], old.Codecs))
+					problems = append(problems, describeBrokenRename(was.Sum, same[0].Sum, renamedInto[was.Sum], old.Codecs))
 				}
 				continue
 			case candidate:
@@ -302,15 +306,12 @@ func Incompatible(old, m *Manifest) []string {
 	return problems
 }
 
-// describeRenameAndMove names the codecs stranded when a sum is renamed and its
-// codecs do not all land in one new sum: entries stored through the old sum's
-// codec are decoded by it, and no new sum's codec holds every one of them.
-func describeRenameAndMove(sum string, into map[string]bool, codecs []Codec) string {
-	sums := make([]string, 0, len(into))
-	for s := range into {
-		sums = append(sums, s)
-	}
-	slices.Sort(sums)
+// describeBrokenRename names the codecs stranded when the sum they were stored
+// through is gone and no re-spelling replaced it: a rename whose codecs were
+// split across several sums, or a sum folded into one the base already
+// declared. Either way no new sum's codec holds every entry the old one
+// decoded.
+func describeBrokenRename(sum, target string, into map[string]bool, codecs []Codec) string {
 	var names []string
 	for _, c := range codecs {
 		if c.Sum == sum {
@@ -318,6 +319,14 @@ func describeRenameAndMove(sum string, into map[string]bool, codecs []Codec) str
 		}
 	}
 	slices.Sort(names)
+	if len(into) == 1 {
+		return fmt.Sprintf("sum %s is gone and its codecs were moved into %s, a sum the base already declares, so the codec the entries were stored through can no longer decode them: %s", sum, target, strings.Join(names, ", "))
+	}
+	sums := make([]string, 0, len(into))
+	for s := range into {
+		sums = append(sums, s)
+	}
+	slices.Sort(sums)
 	return fmt.Sprintf("sum %s was renamed, but its codecs were split across %s, so the codec the entries were stored through can no longer decode them: %s", sum, strings.Join(sums, ", "), strings.Join(names, ", "))
 }
 
