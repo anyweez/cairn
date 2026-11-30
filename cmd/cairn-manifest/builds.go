@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/build"
 	"go/build/constraint"
@@ -82,9 +83,22 @@ func (x *extractor) readBuilds(dir string, patterns []string) {
 		if !x.seen[path] || fileBuild(path) == "" || strings.HasSuffix(path, "_test.go") {
 			continue
 		}
-		x.readOtherSide(dir, path)
+		if !x.readOtherSide(dir, path) {
+			// Committing this host's reading would be the guess the whole
+			// search exists to avoid: a shape, rule or table the file decides
+			// would be recorded as this build's alone, and the tree would then
+			// produce a manifest here and an error on a host that can read the
+			// other side.
+			x.errs = append(x.errs, fmt.Sprintf("%s: %s: no build that leaves the file out can be read, so a rule, table or stored shape the file decides has no other side to compare", x.rel(path), buildConstraint(path)))
+		}
 	}
 }
+
+// maxOtherSides bounds the loads spent finding a build that leaves one file
+// out. The context is chosen, not searched for, so the first is normally the
+// answer; the bound is here so a package that cannot build on any of them does
+// not turn one file into a load per platform.
+const maxOtherSides = 3
 
 // readOtherSide reads the package of a constrained file the inherited build
 // included in a build that leaves it out, so a value the file decides is
@@ -93,35 +107,92 @@ func (x *extractor) readBuilds(dir string, patterns []string) {
 // leaves out, and a method set or an array length that only one side has would
 // be recorded exactly where this host happens to sit.
 //
-// It is best effort: a package that needs the file to type-check cannot be read
-// without it, and the file's own build has already given the answer the search
-// can state. What the load does read is a second rendering to compare.
-func (x *extractor) readOtherSide(dir, path string) {
+// It reports whether a build that leaves the file out was read. A package that
+// needs the file to type-check cannot be read without it, which the caller
+// reports: this host's reading is then the only one, and committing it would be
+// the guess the search exists to avoid.
+func (x *extractor) readOtherSide(dir, path string) bool {
 	pkgDir := filepath.Dir(path)
 	rel, err := filepath.Rel(dir, pkgDir)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return
+		return false
 	}
 	pattern := "."
 	if rel != "." {
 		pattern = "./" + filepath.ToSlash(rel)
 	}
-	overlay, cleanup, err := hideOverlay(otherPackage(path))
+	hide := otherPackage(path)
+	overlay, cleanup, err := hideOverlay(hide)
 	if err != nil {
-		return
+		return false
 	}
 	defer cleanup()
+	tried := 0
 	for _, ctx := range excludingContexts(path) {
-		key := ctx.key() + " " + pkgDir + " without " + path
-		if x.otherSides[key] {
+		// Keyed on the package, the build and what was hidden from it: two
+		// files that exclude together share the other side, and one load serves
+		// both, while a file in a different package clause keeps its own.
+		key := ctx.key() + " " + pkgDir + " hiding " + strings.Join(hide, ",")
+		if read, done := x.otherSides[key]; done {
+			if read {
+				return true
+			}
 			continue
 		}
-		x.otherSides[key] = true
-		if x.loadBuild(dir, ctx, pattern, overlay) != nil {
-			continue // this build cannot read the package; another side may
+		// A build with none of the package's files in it loads no package, which
+		// the go command reports as an error: that side declares nothing rather
+		// than failing to be read, and the registrations the package does have
+		// carry the constraint that selects them.
+		if !dirBuilds(path, ctx) {
+			x.otherSides[key] = true
+			return true
 		}
-		return
+		if tried == maxOtherSides {
+			return false
+		}
+		tried++
+		pkgs, err := loadPackages(buildConfig(dir, ctx, overlay), pattern)
+		if err != nil {
+			var none noPackagesError
+			if errors.As(err, &none) {
+				x.otherSides[key] = true
+				return true
+			}
+			x.otherSides[key] = false
+			continue
+		}
+		x.extract(pkgs)
+		x.otherSides[key] = true
+		return true
 	}
+	return false
+}
+
+// dirBuilds reports whether any file of path's package belongs to ctx's build.
+// A package with none of its files in a build is absent from that build rather
+// than unreadable, and the go command reports the absence as a package error.
+func dirBuilds(path string, ctx buildContext) bool {
+	dir := filepath.Dir(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	pkg, _ := packageClause(path)
+	for _, e := range entries {
+		if e.IsDir() || !isGoFile(e.Name()) {
+			continue
+		}
+		sibling := filepath.Join(dir, e.Name())
+		// A file of another package shares no build with this one, and the
+		// load hides it the same way.
+		if other, err := packageClause(sibling); err == nil && other != pkg {
+			continue
+		}
+		if ctx.selects(sibling) {
+			return true
+		}
+	}
+	return false
 }
 
 // excludingContexts lists builds that leave path out, the pair the toolchain
@@ -293,6 +364,18 @@ func searchFailure(name, constraint string, tried int, stopped bool, loadErrs []
 // file unread, and reporting the loader's message says why. overlay, when set,
 // is a go list flag that removes the files the directory cannot build with.
 func (x *extractor) loadBuild(dir string, ctx buildContext, pattern, overlay string) []string {
+	pkgs, err := loadPackages(buildConfig(dir, ctx, overlay), pattern)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	x.extract(pkgs)
+	return nil
+}
+
+// buildConfig is the load one build context asks for: the module at dir, read
+// with ctx's GOOS, GOARCH and tags, and with overlay's files hidden when it is
+// set.
+func buildConfig(dir string, ctx buildContext, overlay string) *packages.Config {
 	cfg := &packages.Config{
 		Mode:  packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo,
 		Dir:   dir,
@@ -305,12 +388,7 @@ func (x *extractor) loadBuild(dir string, ctx buildContext, pattern, overlay str
 	if overlay != "" {
 		cfg.BuildFlags = append(cfg.BuildFlags, overlay)
 	}
-	pkgs, err := loadPackages(cfg, pattern)
-	if err != nil {
-		return []string{err.Error()}
-	}
-	x.extract(pkgs)
-	return nil
+	return cfg
 }
 
 // otherPackage returns the files in path's directory that declare a package
