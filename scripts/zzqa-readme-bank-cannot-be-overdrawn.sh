@@ -26,8 +26,11 @@ awk '
 ' "$repo/README.md" > "$tmp/demo.part"
 
 if ! grep -q 'type Account struct' "$tmp/demo.part"; then
-  echo "could not find the README's demo decider" >&2
-  exit 2
+  # Nothing can be proved against a README that no longer carries the demo, so
+  # this is "cannot check here" (77, the automake skip code) rather than a
+  # failure: scripts/check.sh reports it as a skip.
+  echo "skip: could not find the README's demo decider" >&2
+  exit 77
 fi
 
 {

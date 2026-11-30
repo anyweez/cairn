@@ -8,10 +8,10 @@
 # This fails while scripts/check.sh does not run every committed shell test in
 # scripts/, and passes once the gate runs them and fails the gate when one
 # fails. A file counts as a shell test when its name ends in _test.sh, or when
-# it is named zzqa_*.sh (the regression tests a QA pass commits beside the
-# scripts they cover). qa-*.sh and *-race.sh are reproductions of findings that
-# a person runs while reading one, not tests of the scripts, and are not
-# required here.
+# it is named zzqa[-_]*.sh (the regression tests a QA pass commits beside the
+# scripts they cover, under either separator). qa-*.sh and *-race.sh are
+# reproductions of findings that a person runs while reading one, not tests of
+# the scripts, and are not required here.
 #
 # The gate may name a test outright or run it through a glob, so both forms
 # count as running it: every scripts/<name>.sh token in check.sh is expanded
@@ -24,7 +24,8 @@ while IFS= read -r token; do
   for path in $token; do
     [ -f "$path" ] && covered+=("$path")
   done
-done < <(grep -oE 'scripts/[A-Za-z0-9_.*-]+\.sh' scripts/check.sh || true)
+# A bracket expression in a glob (scripts/zzqa[-_]*.sh) is part of the token.
+done < <(grep -oE 'scripts/[][A-Za-z0-9_.*-]+\.sh' scripts/check.sh || true)
 
 is_covered() {
   local file=$1 c
@@ -36,7 +37,7 @@ is_covered() {
 
 missing=()
 seen=()
-for path in scripts/*_test.sh scripts/zzqa_*.sh; do
+for path in scripts/*_test.sh scripts/zzqa[-_]*.sh; do
   [ -f "$path" ] || continue
   # A file matching both patterns is one test, not two.
   case " ${seen[*]-} " in *" $path "*) continue ;; esac
