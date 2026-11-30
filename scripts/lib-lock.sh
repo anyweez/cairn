@@ -31,7 +31,9 @@
 # The minute is counted from when this caller first saw *that* directory empty,
 # because the name can be taken over and reused while it waits: an age that
 # travelled with the name would take the next holder's lock over the moment it
-# is in the same mkdir-to-metadata window.
+# is in the same mkdir-to-metadata window. The caller marks the directory it is
+# ageing, so a lock created at the name afterwards starts a fresh window even
+# when it is given the removed directory's inode number.
 # An EXIT trap releases the lock when the critical section fails or the script
 # is interrupted.
 #
@@ -124,7 +126,7 @@ _lock_pid_reused() {
 # is now gone, 2 when another caller is taking it over or DIR has gone, and 1
 # when the directory cannot be moved aside at all.
 _lock_takeover() {
-  local dir=$1 pid=$2 inode=$3 stale="$1.stale.$$" status=0
+  local dir=$1 pid=$2 inode=$3 stale="$1.stale.$$" status=0 moved=
   _lock_claim "$dir" "$pid" "$inode" || status=$?
   [ "$status" -eq 0 ] || return "$status"
   # Move only the lock this caller claimed. A caller that found this claim dead
@@ -146,6 +148,17 @@ _lock_takeover() {
     # Another caller cleared the claim between the check and the move, so this
     # caller never won the takeover. The stale lock has left the name and
     # nothing was created at it, so the next mkdir settles who takes it.
+    rm -rf "$stale" 2>/dev/null || true
+    return 2
+  fi
+  # The lock must still be the one this caller decided about now that it has
+  # been moved. A holder that recorded itself between the check above and the
+  # move is alive -- the empty window the age exists to wait out can end late --
+  # and its lock is not this caller's to delete. Put it back while the name is
+  # still free; either way this caller must not go on to take the name.
+  moved=$(cat "$stale/pid" 2>/dev/null || true)
+  if [ "$moved" != "$pid" ]; then
+    [ -e "$dir" ] || mv "$stale" "$dir" 2>/dev/null || true
     rm -rf "$stale" 2>/dev/null || true
     return 2
   fi
@@ -322,7 +335,7 @@ _lock_takeover_possible() {
 
 lock_acquire() {
   local dir=${TMPDIR:-/tmp}/$1.lock
-  local pid now seen= seen_ino= missing=0 inode reason stale
+  local pid now seen= seen_ino= missing=0 inode age reason stale
   _lock_claim_seen=
   _lock_claim_ino=
   while ! mkdir "$dir" 2>/dev/null; do
@@ -388,10 +401,23 @@ lock_acquire() {
       # next holder is between mkdir and recording itself, which is the window
       # the age exists to wait out, so the aged caller would take the live lock
       # over at once and both would be inside the section at the same time.
-      inode=$(_lock_inode "$dir")
-      if [ "$inode" != "$seen_ino" ]; then
-        seen_ino=$inode
-        seen=$now
+      # The age is held by a marker inside the directory rather than matched by
+      # inode, because inode numbers are reused: a lock created at the name
+      # after a takeover could otherwise inherit the age of the one removed.
+      age=$dir/.age.$$
+      if [ ! -e "$age" ]; then
+        if : >"$age" 2>/dev/null; then
+          seen=$now
+        else
+          # Nothing can be written here, so the directory cannot be claimed and
+          # taken over either. The inode is the best identity left, and it keeps
+          # the "remove it by hand" report coming.
+          inode=$(_lock_inode "$dir")
+          if [ "$inode" != "$seen_ino" ]; then
+            seen_ino=$inode
+            seen=$now
+          fi
+        fi
       fi
       if ! _lock_takeover_possible "$dir"; then
         # A lock released between the read and here is not there to remove;

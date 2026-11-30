@@ -15,6 +15,7 @@ set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 real_mv=$(command -v mv)
+real_cat=$(command -v cat)
 lock_name=zzqa-takeover-$$
 lock_dir=$tmp/$lock_name.lock
 pids=
@@ -112,4 +113,42 @@ done
 if [ -e "$tmp/two-holders" ]; then
   failed "two callers held the lock at once: the delayed takeover moved the live holder's lock"
 fi
+
+# A taker that has decided an empty lock is stale must still look at the lock it
+# moved: its holder can record itself in the window between the last check and
+# the rename, and the directory that lands aside then holds a live lock. It must
+# be put back and the takeover abandoned, not deleted with the stale one --
+# otherwise the name is free while its holder is inside and a second caller
+# acquires it.
+live_pid=$$
+age_lock=$tmp/$lock_name-age.lock
+mkdir "$age_lock"
+mkdir "$tmp/catbin"
+cat >"$tmp/catbin/cat" <<EOF
+#!/usr/bin/env bash
+case \${1:-} in
+  "$age_lock/claim/pid")
+    n=0
+    [ -f "$tmp/claim-reads" ] && n=\$(cat "$tmp/claim-reads")
+    n=\$((n + 1))
+    printf '%s\\n' "\$n" >"$tmp/claim-reads"
+    # The second read is the one just before the rename; the holder records
+    # itself there, which is the window this check holds open.
+    [ "\$n" -eq 2 ] && printf '%s\\n' "$live_pid" >"$age_lock/pid"
+    ;;
+esac
+exec "$real_cat" "\$@"
+EOF
+chmod +x "$tmp/catbin/cat"
+
+PATH="$tmp/catbin:$PATH" bash -c '. "$1"; _lock_takeover "$2" "" "$(_lock_inode "$2")"' _ \
+  "$root/scripts/lib-lock.sh" "$age_lock"
+takeover_status=$?
+if [ "$takeover_status" != 2 ]; then
+  failed "a takeover whose lock recorded a holder went on instead of backing off (status $takeover_status)"
+fi
+[ "$(cat "$age_lock/pid" 2>/dev/null)" = "$live_pid" ] ||
+  failed "the takeover did not put the live lock it had moved back"
+[ -e "$age_lock.stale.$live_pid" ] && failed "the takeover left its move-aside directory behind"
+
 echo "PASS: the delayed takeover did not put two callers inside the lock"
