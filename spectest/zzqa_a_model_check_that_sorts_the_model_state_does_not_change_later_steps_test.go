@@ -21,15 +21,17 @@ type zzqaOrderState struct{ Items []int }
 type zzqaOrderMsg struct{ N int }
 type zzqaOrderEvent struct{ N int }
 
-var zzqaOrderRefines = spec.Rule{ID: "ZR1", Kind: spec.Refines, Status: spec.Established,
-	Statement: "The order model's next first item differs from the machine's."}
+func zzqaOrderRule() spec.Rule {
+	return spec.Rule{ID: "ZR1", Kind: spec.Refines, Status: spec.Established,
+		Statement: "The order model's next first item differs from the machine's."}
+}
 
 // zzqaOrderModel is the reference model: it appends to the same list and
 // returns the list's first item. Agree compares the lists as multisets, which
 // is what sorts them.
 func zzqaOrderModel(sortModelInPlace bool) spectest.Refinement[zzqaOrderState, zzqaOrderMsg, int] {
 	return spectest.Refines(spectest.Model[zzqaOrderState, zzqaOrderState, zzqaOrderMsg, int]{
-		Rule:    zzqaOrderRefines,
+		Rule:    zzqaOrderRule(),
 		Initial: func() zzqaOrderState { return zzqaOrderState{} },
 		Step: func(s zzqaOrderState, m zzqaOrderMsg) (zzqaOrderState, int, *cairn.Refusal) {
 			next := zzqaOrderState{Items: append(slices.Clone(s.Items), m.N)}
@@ -99,6 +101,6 @@ func TestAModelCheckThatSortsItsStateDoesNotChangeLaterSteps(t *testing.T) {
 	}
 	if failed {
 		t.Fatalf("a model check that sorts the model state it is given changed the model's later steps, so a correct machine failed %s:\n%s",
-			zzqaOrderRefines.ID, msg)
+			zzqaOrderRule().ID, msg)
 	}
 }
