@@ -600,6 +600,11 @@ func TestIncompatible(t *testing.T) {
 		// sum's codec unable to decode the entries it stored, though the type
 		// itself is unchanged. Only a sum gone from the manifest was respelled.
 		{"moved to another sum the manifest declares", []Codec{{Sum: "x.Event", Name: "x.happened", Version: 1, Fields: v1}}, []Codec{{Sum: "x.Event", Name: "x.other", Version: 1, Fields: v1}, {Sum: "x.Admin", Name: "x.happened", Version: 1, Fields: v1}}, "moved from sum x.Event to x.Admin"},
+		// A rename that also moves one of the old sum's codecs to a second sum
+		// leaves no codec holding everything the old one stored. Each codec
+		// looks renamed on its own, so the old sum has to be judged whole.
+		{"renamed with a codec moved to another sum", []Codec{{Sum: "x.Event", Name: "x.happened", Version: 1, Fields: v1}, {Sum: "x.Event", Name: "x.other", Version: 1, Fields: v1}}, []Codec{{Sum: "x.Admin", Name: "x.other", Version: 1, Fields: v1}, {Sum: "x.Events", Name: "x.happened", Version: 1, Fields: v1}}, "split across"},
+		{"renamed into one sum", []Codec{{Sum: "x.Event", Name: "x.happened", Version: 1, Fields: v1}, {Sum: "x.Event", Name: "x.other", Version: 1, Fields: v1}}, []Codec{{Sum: "x.Events", Name: "x.happened", Version: 1, Fields: v1}, {Sum: "x.Events", Name: "x.other", Version: 1, Fields: v1}}, ""},
 		{"went back", []Codec{codec(2, v2, 1)}, []Codec{codec(1, v1)}, "went back from version 2 to 1"},
 		{"reshaped", []Codec{codec(1, v1)}, []Codec{codec(1, v2)}, "changed shape without a version bump"},
 		{"no upcaster", []Codec{codec(1, v1)}, []Codec{codec(3, v2, 2)}, "no upcaster from version 1"},
