@@ -67,13 +67,14 @@ type Machine[S, M, R, Ev, Ef any] struct {
 	Steps int
 
 	// Codecs, when given, are round-tripped on every message, accepted result,
-	// event and effect. A nil codec in the set is not checked. Decide and Evolve
-	// are handed the values the codec stores — the message and each event
-	// encoded into its own envelope and decoded back — so a codec that changes a
-	// value is judged as the ledger judges it, not against a state no stream
-	// reaches. A message the decider refused is not round-tripped when the codec
-	// cannot store it: the ledger answers the refusal without writing an entry,
-	// so the message never has to survive a codec.
+	// event and effect. A nil codec in the set is not checked. Decide, Evolve,
+	// the laws and the models are handed the values the codec stores — the
+	// message and each event encoded into its own envelope and decoded back — so
+	// a codec that changes a value is judged as the ledger judges it, not
+	// against a state no stream reaches. A message the decider refused is not
+	// round-tripped when the codec cannot store it: the ledger answers the
+	// refusal without writing an entry, so the message never has to survive a
+	// codec.
 	Codecs *codec.Set[M, R, Ev, Ef]
 
 	// Snapshots says the state is persisted as JSON, so it must round-trip.
@@ -211,19 +212,21 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 		// — it keeps a time's offset and drops its zone name — and D6 tolerates
 		// that, so a decider that reads the name would otherwise be judged
 		// against a state no stream reaches. msg stays as sent for the trace and
-		// for D6, which judges the message the caller sent and the entry holds.
+		// for D6, which judges the message the caller sent and the entry holds;
+		// the laws, changes and models get the same value Decide did, so a
+		// transition is one the ledger can produce.
 		on := m.storedMessage(msg)
 		// Each call gets its own copy of that value: one live value shared by
 		// both calls would answer "did the first call change its input?" under
 		// D1's name.
 		first, ok := guard(func() cairn.Decision[R, Ev, Ef] { return m.Decider.Decide(state, clone(on)) })
-		j(Total, spec.Check(ok, "Decide panicked on %+v: %v", msg, first.panic))
+		j(Total, spec.Check(ok, "Decide panicked on %+v: %v", on, first.panic))
 		decision := first.value
-		j(Isolated, spec.Check(fingerprint(state) == before, "Decide modified its state for %+v", msg))
+		j(Isolated, spec.Check(fingerprint(state) == before, "Decide modified its state for %+v", on))
 
 		second, secondOK := guard(func() cairn.Decision[R, Ev, Ef] { return m.Decider.Decide(state, clone(on)) })
-		j(Total, spec.Check(secondOK, "Decide panicked on its second call with %+v: %v", msg, second.panic))
-		j(Isolated, spec.Check(fingerprint(state) == before, "Decide modified its state on its second call for %+v", msg))
+		j(Total, spec.Check(secondOK, "Decide panicked on its second call with %+v: %v", on, second.panic))
+		j(Isolated, spec.Check(fingerprint(state) == before, "Decide modified its state on its second call for %+v", on))
 		if ok && secondOK {
 			j(Deterministic, spec.Check(codec.EqualRoundTripped(decision, second.value),
 				"decided %+v, then %+v", decision, second.value))
@@ -261,15 +264,15 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 
 		m.checkCodecs(j, msg, decision)
 
-		tr := spec.Transition[S, M, R, Ev, Ef]{Before: state, Msg: msg, Decision: decision, After: after}
+		tr := spec.Transition[S, M, R, Ev, Ef]{Before: state, Msg: on, Decision: decision, After: after}
 		for _, l := range m.Laws {
 			j(l.Rule, checked(func() spec.Verdict { return l.Check(clone(tr)) }))
 		}
 		for _, c := range m.Changes {
-			j(c.Rule, checked(func() spec.Verdict { return c.Check(clone(state), clone(msg), clone(after)) }))
+			j(c.Rule, checked(func() spec.Verdict { return c.Check(clone(state), clone(on), clone(after)) }))
 		}
 		for i, r := range models {
-			for _, v := range r.step(msg, decision.Result, decision.Refusal, after) {
+			for _, v := range r.step(on, decision.Result, decision.Refusal, after) {
 				j(m.Models[i].rule(), v)
 			}
 		}

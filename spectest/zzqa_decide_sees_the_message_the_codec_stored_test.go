@@ -108,3 +108,32 @@ func TestDecideSeesTheMessageTheCodecStores(t *testing.T) {
 		t.Fatalf("the failure does not name the rule the stored state violates:\n%s", msg)
 	}
 }
+
+// A law is judged on a transition the ledger can produce: the message it is
+// given is the one Decide was given, so a law that correlates a message with
+// the decision made from it agrees with a machine every stream supports.
+func TestLawsSeeTheMessageTheCodecStores(t *testing.T) {
+	m := zzqaZoneMachine()
+	// ZZ1 would reject the stored zone, which is the reproduction above; this
+	// test is about the law alone.
+	m.Invariants = nil
+	law := spec.Rule{ID: "ZZ2", Kind: spec.Never, Status: spec.Established,
+		Statement: "The zone a decision records is the zone its message carries."}
+	m.Laws = []spec.Law[zzqaZoneState, zzqaZoneSum, int, zzqaZoneEvent, struct{}]{{
+		Rule: law,
+		Check: func(tr spec.Transition[zzqaZoneState, zzqaZoneSum, int, zzqaZoneEvent, struct{}]) spec.Verdict {
+			if len(tr.Decision.Events) != 1 {
+				return spec.Fail("the fixture decides %d events, want 1", len(tr.Decision.Events))
+			}
+			carried := tr.Msg.(zzqaZoneMsg).At.Format("MST")
+			recorded := tr.Decision.Events[0].Zone
+			return spec.Check(recorded == carried, "recorded the zone %q, the message carries %q", recorded, carried)
+		},
+	}}
+
+	msg, failed, err := spectest.Fails(t, m.Check)
+	if err != nil || failed {
+		t.Fatalf("this machine's decision matches the message it was given, so %s must not fail it: err=%v\n%s",
+			law.ID, err, msg)
+	}
+}
