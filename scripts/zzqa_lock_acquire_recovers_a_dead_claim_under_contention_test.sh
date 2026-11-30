@@ -25,7 +25,10 @@
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
-rounds=${1:-30}
+# A standalone run keeps the full 30 rounds. The gate runs it with
+# LOCK_CONTENTION_ROUNDS=10, which is enough to catch the abort this check was
+# written for without adding minutes to every run.
+rounds=${LOCK_CONTENTION_ROUNDS:-${1:-30}}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 

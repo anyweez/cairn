@@ -28,6 +28,10 @@
 # alive forever as far as `kill -0` is concerned (see _lock_pid_reused).
 # A caller whose read straddles a release sees no PID and no directory: it
 # retries and acquires, rather than reporting a stale lock that is not there.
+# The minute is counted from when this caller first saw *that* directory empty,
+# because the name can be taken over and reused while it waits: an age that
+# travelled with the name would take the next holder's lock over the moment it
+# is in the same mkdir-to-metadata window.
 # An EXIT trap releases the lock when the critical section fails or the script
 # is interrupted.
 #
@@ -318,7 +322,7 @@ _lock_takeover_possible() {
 
 lock_acquire() {
   local dir=${TMPDIR:-/tmp}/$1.lock
-  local pid now seen= missing=0 inode reason stale
+  local pid now seen= seen_ino= missing=0 inode reason stale
   _lock_claim_seen=
   _lock_claim_ino=
   while ! mkdir "$dir" 2>/dev/null; do
@@ -326,8 +330,10 @@ lock_acquire() {
       # mkdir failed with no lock directory to inspect. Anything that is not a
       # lock directory at the name is not a caller that released it, and a
       # parent that cannot be written cannot hold one either: report both at
-      # once rather than wait out the window below.
-      if [ -e "$dir" ] || [ -L "$dir" ] ||
+      # once rather than wait out the window below. A directory created at the
+      # name since the test above is a caller that just took or released the
+      # lock, not something unusable, so it is retried rather than reported.
+      if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; } ||
          [ ! -d "${dir%/*}" ] ||
          [ ! -w "${dir%/*}" ] || [ ! -x "${dir%/*}" ]; then
         echo "lock $dir: cannot create the lock directory" >&2
@@ -355,6 +361,7 @@ lock_acquire() {
       # let a second caller into the check-then-act and reintroduce the
       # name-conflict race this lock exists to prevent.
       seen=
+      seen_ino=
       if ! _lock_process_alive "$pid"; then
         stale=1
         reason="holder $pid is gone"
@@ -371,16 +378,27 @@ lock_acquire() {
       # any directory created next from when it is first seen empty.
       if [ ! -d "$dir" ]; then
         seen=
+        seen_ino=
         continue
       fi
       # A holder killed between mkdir and recording itself leaves no PID to
-      # check, so age the lock from when this caller first saw it empty.
-      [ -n "$seen" ] || seen=$now
+      # check, so age the lock from when this caller first saw *this* directory
+      # empty. The name can be taken over and reused while this caller waits,
+      # and an age carried across that is the age of a lock that is gone: the
+      # next holder is between mkdir and recording itself, which is the window
+      # the age exists to wait out, so the aged caller would take the live lock
+      # over at once and both would be inside the section at the same time.
+      inode=$(_lock_inode "$dir")
+      if [ "$inode" != "$seen_ino" ]; then
+        seen_ino=$inode
+        seen=$now
+      fi
       if ! _lock_takeover_possible "$dir"; then
         # A lock released between the read and here is not there to remove;
         # report only a directory that is still there, and retry otherwise.
         if [ ! -d "$dir" ]; then
           seen=
+          seen_ino=
           continue
         fi
         echo "lock $dir: cannot remove the stale lock directory; remove it by hand" >&2
@@ -393,6 +411,12 @@ lock_acquire() {
     fi
     if [ -n "$stale" ]; then
       inode=$(_lock_inode "$dir")
+      # The age belonged to the lock just inspected, and a takeover leaves the
+      # name free for another caller: whatever happens, this caller must watch
+      # the directory at the name for a full window before it can take one over
+      # again.
+      seen=
+      seen_ino=
       if _lock_takeover "$dir" "$pid" "$inode"; then
         echo "lock $dir: $reason, taking it" >&2
       else
@@ -401,7 +425,6 @@ lock_acquire() {
             # Either another caller is taking it over or the lock went away in
             # between: there is nothing to remove by hand, and the next mkdir
             # settles which.
-            seen=
             ;;
           *)
             echo "lock $dir: cannot remove the stale lock directory; remove it by hand" >&2

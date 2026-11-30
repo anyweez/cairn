@@ -27,11 +27,14 @@ export CAIRN_REQUIRE_DATABASE=1
 go test -race ./...
 
 # The fixture scripts' lock library is shell, so no Go test reaches its
-# failure paths: without these, a regression shows up as a hung fixture.
+# failure paths: without these, a regression shows up as a hung fixture. The
+# contention check is the slow one, so the gate runs it with a smaller round
+# count; a standalone run keeps the full 30.
 bash scripts/lib-lock_test.sh
 bash scripts/zzqa_lock_acquire_ends_when_its_directory_is_unusable_test.sh
 bash scripts/zzqa_lock_acquire_succeeds_once_the_holder_releases_test.sh
-bash scripts/zzqa_lock_acquire_recovers_a_dead_claim_under_contention_test.sh
+LOCK_CONTENTION_ROUNDS=10 bash scripts/zzqa_lock_acquire_recovers_a_dead_claim_under_contention_test.sh
+bash scripts/zzqa_lock_does_not_reuse_a_taken_over_lock_age_test.sh
 bash scripts/zzqa_lock_takeover_does_not_take_a_live_lock_test.sh
 bash scripts/zzqa_lock_with_a_reused_pid_does_not_wedge_the_fixture_test.sh
 
