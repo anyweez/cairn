@@ -169,12 +169,15 @@ func TestDeletingAnOlderRowLeavesTheRowsStoredAfterIt(t *testing.T) {
 	}
 
 	// The control: the newest row of a slot releases the older rows it
-	// replaced, which is how the documented erasure reaches them.
-	content.Delete(third)
-	if got := content.Text(first); got != "" {
-		t.Fatalf("deleting the current row left the oldest row behind: %q", got)
-	}
-	if got := content.Text(second); got != "" {
+	// replaced, which is how the documented erasure reaches them. A slot of its
+	// own, so the deletes above cannot make this pass.
+	old := content.PutFor("rationale/d-2", ana, "the old outcome")
+	current := content.PutFor("rationale/d-2", ben, "the current outcome")
+	content.Delete(current)
+	if got := content.Text(old); got != "" {
 		t.Fatalf("deleting the current row left the row it replaced behind: %q", got)
+	}
+	if got := content.Text(current); got != "" {
+		t.Fatalf("the row the state named survived deletion: %q", got)
 	}
 }

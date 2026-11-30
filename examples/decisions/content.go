@@ -34,7 +34,11 @@ type Content struct {
 	// Forget.
 	owner map[Ref]rowOwner
 	// seq counts the rows stored for a slot, so release can tell the row a
-	// state names from the older rows it replaced.
+	// state names from the older rows it replaced. It is the order the rows
+	// were stored in, which in this example is also the order their requests
+	// were recorded: its only edit path is driven a request at a time. A real
+	// table must take the order from recording, not storing — two requests can
+	// store before either records — and assign it from the ledger's sequence.
 	seq uint64
 	// held is the member row each request using it is holding, so a name
 	// minted for a request that records nothing is released when the last
@@ -44,7 +48,8 @@ type Content struct {
 
 // rowOwner is what names a row of text: the slot whose state names it, the
 // member whose request stored it, and a sequence that orders it against the
-// other rows of the slot. A later request stores a higher sequence.
+// other rows of the slot. A later request stores a higher sequence; see the
+// comment on Content.seq.
 type rowOwner struct {
 	slot   string
 	member Member
