@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# A lock_acquire takeover decides from the PID it read and then moves the lock
-# by path. Another caller can take the stale lock and replace that path with a
-# fresh, live lock in between, so the first caller moves the new holder's lock
-# aside and both callers enter the critical section the lock exists to
-# serialise. The fixture scripts then run their check-then-act (docker run by
-# container name, docker rm -f on a port mismatch) at the same time.
+# A lock_acquire takeover decides from the PID the lock names and then moves it
+# aside. Another caller can replace the name with a fresh, live lock in between,
+# so the first caller's rename moves the new holder's lock. It must read the
+# target of the link it moved and put it back when it names a live holder,
+# rather than delete it with the stale lock -- otherwise the name is free while
+# its holder is inside and both callers enter the critical section the lock
+# exists to serialise. The fixture scripts then run their check-then-act (docker
+# run by container name, docker rm -f on a port mismatch) at the same time.
 #
 # One caller's `mv` is delayed here so the window is open for a known time; the
 # lock itself is unmodified. A correct takeover removes or renames only the
@@ -15,7 +17,6 @@ set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 real_mv=$(command -v mv)
-real_cat=$(command -v cat)
 lock_name=zzqa-takeover-$$
 lock_dir=$tmp/$lock_name.lock
 pids=
@@ -29,8 +30,7 @@ cleanup() {
 trap cleanup EXIT
 
 # A stale lock, as a caller killed while holding it leaves behind.
-mkdir -p "$lock_dir"
-printf '%s\n' 99999999 >"$lock_dir/pid"
+ln -s 99999999 "$lock_dir"
 
 # The delayed mv: announce that the takeover is about to happen, give the other
 # caller time to replace the lock, then move whatever is at the path now.
@@ -114,41 +114,21 @@ if [ -e "$tmp/two-holders" ]; then
   failed "two callers held the lock at once: the delayed takeover moved the live holder's lock"
 fi
 
-# A taker that has decided an empty lock is stale must still look at the lock it
-# moved: its holder can record itself in the window between the last check and
-# the rename, and the directory that lands aside then holds a live lock. It must
-# be put back and the takeover abandoned, not deleted with the stale one --
-# otherwise the name is free while its holder is inside and a second caller
-# acquires it.
+# A takeover must look at the link it moved. One that names a live holder was
+# created between this caller's read and its rename, and deleting it with the
+# stale lock would leave the name free while its holder is inside.
 live_pid=$$
-age_lock=$tmp/$lock_name-age.lock
-mkdir "$age_lock"
-mkdir "$tmp/catbin"
-cat >"$tmp/catbin/cat" <<EOF
-#!/usr/bin/env bash
-case \${1:-} in
-  "$age_lock/claim/pid")
-    n=0
-    [ -f "$tmp/claim-reads" ] && n=\$(cat "$tmp/claim-reads")
-    n=\$((n + 1))
-    printf '%s\\n' "\$n" >"$tmp/claim-reads"
-    # The second read is the one just before the rename; the holder records
-    # itself there, which is the window this check holds open.
-    [ "\$n" -eq 2 ] && printf '%s\\n' "$live_pid" >"$age_lock/pid"
-    ;;
-esac
-exec "$real_cat" "\$@"
-EOF
-chmod +x "$tmp/catbin/cat"
-
-PATH="$tmp/catbin:$PATH" bash -c '. "$1"; _lock_takeover "$2" "" "$(_lock_inode "$2")"' _ \
-  "$root/scripts/lib-lock.sh" "$age_lock"
+live_lock=$tmp/$lock_name-live.lock
+ln -s "$live_pid" "$live_lock"
+bash -c '. "$1"; _lock_takeover "$2" 99999999' _ "$root/scripts/lib-lock.sh" "$live_lock"
 takeover_status=$?
 if [ "$takeover_status" != 2 ]; then
-  failed "a takeover whose lock recorded a holder went on instead of backing off (status $takeover_status)"
+  failed "a takeover whose link named a live holder went on instead of backing off (status $takeover_status)"
 fi
-[ "$(cat "$age_lock/pid" 2>/dev/null)" = "$live_pid" ] ||
+[ "$(readlink "$live_lock" 2>/dev/null)" = "$live_pid" ] ||
   failed "the takeover did not put the live lock it had moved back"
-[ -e "$age_lock.stale.$live_pid" ] && failed "the takeover left its move-aside directory behind"
+for leftover in "$live_lock".stale.*; do
+  [ -e "$leftover" ] && failed "the takeover left its move-aside link behind"
+done
 
 echo "PASS: the delayed takeover did not put two callers inside the lock"

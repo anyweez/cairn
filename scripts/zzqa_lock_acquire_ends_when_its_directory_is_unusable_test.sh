@@ -1,16 +1,12 @@
 #!/usr/bin/env bash
 # scripts/lib-lock.sh promises that "a caller killed while holding it does not
 # wedge the fixture": a lock whose holder is gone is taken over. That promise
-# only holds while the lock directory can be created and removed. When it
-# cannot -- TMPDIR points at a path that is not there, or a leftover lock
-# directory sits in a directory the caller cannot write -- the takeover's
-# `rm -rf` fails, `mkdir` keeps failing, and lock_acquire's loop has no exit.
-#
-# What a person then sees depends on which branch the loop is in: with no pid
-# recorded it spins silently for a minute and then prints "no holder recorded
-# for more than 60s, taking it" ten times a second, forever; with a pid that is
-# gone it prints "holder N is gone, taking it" and then the same thing. Either
-# way the fixture script that called it never returns and never says why.
+# only holds while the lock's name can be created and its link moved aside. When
+# it cannot -- TMPDIR points at a path that is not there, something that is not
+# a lock sits at the name, or a leftover lock sits in a directory the caller
+# cannot write -- retrying cannot help, and a lock_acquire loop with no exit
+# would spin forever while the fixture script that called it never returns and
+# never says why.
 #
 # Each case below must end within a few seconds: either lock_acquire acquires
 # the lock, or it exits non-zero and says which directory it could not use.
@@ -59,7 +55,7 @@ acquire_for() {
   return 0
 }
 
-# A TMPDIR that is not there: every mkdir inside it fails with ENOENT, which
+# A TMPDIR that is not there: ln -s inside it fails with ENOENT, which
 # lock_acquire cannot tell apart from "someone else holds the lock".
 root=$(mktemp -d)
 missing=$root/not-there
@@ -72,15 +68,15 @@ if [ "$code" -ne 0 ]; then
 fi
 chmod 700 "$root"; rm -rf "$root"; root=
 
-# Something at the lock path that is not a directory -- a regular file or a
-# symlink -- is not a lock another caller released, and mkdir cannot replace
-# it. It must be reported at once, not after waiting out the empty-lock
-# window: a fixture run would otherwise sit silent for a minute first.
-for what in file symlink; do
+# Something at the lock path that is not a lock -- a regular file or a
+# directory left by an older lock protocol -- cannot be created over, and ln
+# cannot replace it. It must be reported at once: a fixture run would otherwise
+# sit silent retrying a name it can never take.
+for what in file directory; do
   root=$(mktemp -d)
   case $what in
     file) : >"$root/$name.lock" ;;
-    symlink) ln -s "$root/not-there" "$root/$name.lock" ;;
+    directory) mkdir "$root/$name.lock" ;;
   esac
   acquire_for "$root" 5 ||
     fail "lock_acquire spun on a $what at $root/$name.lock instead of reporting it"
@@ -94,40 +90,35 @@ for what in file symlink; do
   rm -rf "$root"; root=
 done
 
-# A lock left behind in a directory the caller cannot write: a takeover cannot
-# remove it, so the lock can be neither removed nor created.
+# A lock left behind in a directory the caller cannot write: its link cannot be
+# moved aside, so the lock can be neither removed nor created.
 root=$(mktemp -d)
-mkdir "$root/$name.lock"
-printf '%s\n' 99999999 >"$root/$name.lock/pid" # a pid no process has
-printf '%s\n' 0 >"$root/$name.lock/at"
+ln -s 99999999 "$root/$name.lock" # a pid no process has
 chmod 500 "$root"
 acquire_for "$root" 5 ||
-  fail "lock_acquire spun forever on a lock directory it could not remove ($root/$name.lock); a fixture script would hang here after one 'taking it' line"
+  fail "lock_acquire spun forever on a lock it could not move ($root/$name.lock); a fixture script would hang here after one 'taking it' line"
 cat "$logs/err"
 if [ "$code" -ne 0 ]; then
   grep -q -- "$name.lock" "$logs/err" ||
     fail "lock_acquire exited $code without naming the directory it could not use"
-  [ "$(cat "$root/$name.lock/pid" 2>/dev/null)" = 99999999 ] ||
-    fail "the failed takeover destroyed the lock's pid before reporting"
-  [ -f "$root/$name.lock/at" ] ||
-    fail "the failed takeover destroyed the lock's at file before reporting"
+  [ "$(readlink "$root/$name.lock" 2>/dev/null)" = 99999999 ] ||
+    fail "the failed takeover destroyed the lock before reporting"
 fi
 chmod 700 "$root"; rm -rf "$root"; root=
 
-# A leftover lock with no pid, in a directory the caller cannot write, must be
-# reported at once rather than waiting out the one-minute window first.
+# A lock naming no PID, in a directory the caller cannot write, must be reported
+# at once rather than waited out: no holder is coming to release it.
 root=$(mktemp -d)
-mkdir "$root/$name.lock"
-printf '%s\n' 0 >"$root/$name.lock/at"
+ln -s not-a-pid "$root/$name.lock"
 chmod 500 "$root"
 acquire_for "$root" 5 ||
-  fail "lock_acquire spun forever on a lock with no pid it could not remove ($root/$name.lock); a fixture script would hang here after a minute"
+  fail "lock_acquire spun forever on a lock naming no PID that it could not move ($root/$name.lock)"
 cat "$logs/err"
 if [ "$code" -ne 0 ]; then
   grep -q -- "$name.lock" "$logs/err" ||
     fail "lock_acquire exited $code without naming the directory it could not use"
-  [ -f "$root/$name.lock/at" ] ||
-    fail "the failed takeover destroyed the lock's at file before reporting"
+  [ "$(readlink "$root/$name.lock" 2>/dev/null)" = not-a-pid ] ||
+    fail "the failed takeover destroyed the lock before reporting"
 fi
 chmod 700 "$root"; rm -rf "$root"; root=
 
