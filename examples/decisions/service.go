@@ -122,6 +122,21 @@ func (s *Service) forget(refs ...Ref) {
 	s.Content.discard(refs...)
 }
 
+// recorded stamps the rows a request stored with the seq of the entry that
+// recorded them. That order, not the order the rows were stored in, is what
+// makes a row the one a decision's current state names; see Content.recorded.
+// It runs only for a message the ledger recorded: a refusal's rows are
+// discarded, and a request whose commit outcome is unknown has no entry to
+// stamp them with.
+func (s *Service) recorded(h ledger.Handled[Result], refs ...Ref) {
+	if h.Duplicate {
+		// Nothing was recorded: the rows this request stored are named by no
+		// entry, so another entry's seq would make them a version they are not.
+		return
+	}
+	s.Content.recorded(h.Entry.Seq, refs...)
+}
+
 // uncertain reports the two ledger errors that leave it open whether the
 // message was recorded: ErrRecorded says the transaction committed but its
 // result could not be read, and ErrUnknownOutcome says the connection went away
@@ -178,12 +193,14 @@ func (s *Service) Create(ctx context.Context, by, title string, options ...strin
 		refs = append(refs, ref)
 		seeded[i] = Option{ID: optionID, Title: ref}
 	}
-	_, err = s.Register.Handle(ctx, id, Create{ID: id, By: byID, At: s.Now().UTC(), Title: titleRef, Options: seeded})
+	h, err := s.Register.Handle(ctx, id, Create{ID: id, By: byID, At: s.Now().UTC(), Title: titleRef, Options: seeded})
 	recorded = mayHaveRecorded(err)
 	if err != nil {
 		s.forgetUnlessRecorded(err, refs...)
+		return id, err
 	}
-	return id, err
+	s.recorded(h, refs...)
+	return id, nil
 }
 
 // AddOption adds an option to an open decision and returns its ID.
@@ -197,12 +214,14 @@ func (s *Service) AddOption(ctx context.Context, id, by, title string) (string, 
 	if err != nil {
 		return option, err
 	}
-	_, err = s.Register.Handle(ctx, id, AddOption{By: byID, Option: Option{ID: option, Title: ref}})
+	h, err := s.Register.Handle(ctx, id, AddOption{By: byID, Option: Option{ID: option, Title: ref}})
 	recorded = mayHaveRecorded(err)
 	if err != nil {
 		s.forgetUnlessRecorded(err, ref)
+		return option, err
 	}
-	return option, err
+	s.recorded(h, ref)
+	return option, nil
 }
 
 // SavePosition records where a member stands.
@@ -215,12 +234,14 @@ func (s *Service) SavePosition(ctx context.Context, id, by, option, body string)
 	if err != nil {
 		return err
 	}
-	_, err = s.Register.Handle(ctx, id, SavePosition{By: byID, Option: option, Body: ref})
+	h, err := s.Register.Handle(ctx, id, SavePosition{By: byID, Option: option, Body: ref})
 	recorded = mayHaveRecorded(err)
 	if err != nil {
 		s.forgetUnlessRecorded(err, ref)
+		return err
 	}
-	return err
+	s.recorded(h, ref)
+	return nil
 }
 
 // RecordOutcome settles an open decision.
@@ -233,12 +254,14 @@ func (s *Service) RecordOutcome(ctx context.Context, id, by, chosen, rationale s
 	if err != nil {
 		return err
 	}
-	_, err = s.Register.Handle(ctx, id, RecordOutcome{By: byID, At: s.Now().UTC(), Chosen: chosen, Rationale: ref})
+	h, err := s.Register.Handle(ctx, id, RecordOutcome{By: byID, At: s.Now().UTC(), Chosen: chosen, Rationale: ref})
 	recorded = mayHaveRecorded(err)
 	if err != nil {
 		s.forgetUnlessRecorded(err, ref)
+		return err
 	}
-	return err
+	s.recorded(h, ref)
+	return nil
 }
 
 // SetStatus defers, drops or reopens a decision.
