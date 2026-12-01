@@ -139,11 +139,12 @@ func TestErasureRemovesARationaleAReopenCleared(t *testing.T) {
 	}
 }
 
-// The rows of a slot are the versions of one field in the order they were
-// stored, and only the newest is a row the decision's state can name: a later
-// request replaces an earlier one. Deleting an older version releases only
-// that row, whichever member wrote the rows after it; deleting the newest
-// still releases the versions it replaced.
+// The rows of a slot are the versions of one field in the order their messages
+// were recorded — the order they were stored in, for a row written straight into
+// the table — and only the last is a row the decision's state can name: a later
+// request replaces an earlier one. Deleting an older version releases only that
+// row, whichever member wrote the rows after it; deleting the last still
+// releases the versions it replaced.
 func TestDeletingAnOlderRowLeavesTheRowsStoredAfterIt(t *testing.T) {
 	content := NewContent()
 	ana := content.Member("ana")

@@ -33,12 +33,11 @@ type Content struct {
 	// of that slot. All three are how a row is found again; see Delete and
 	// Forget.
 	owner map[Ref]rowOwner
-	// seq counts the rows stored for a slot, so release can tell the row a
-	// state names from the older rows it replaced. It is the order the rows
-	// were stored in, which in this example is also the order their requests
-	// were recorded: its only edit path is driven a request at a time. A real
-	// table must take the order from recording, not storing — two requests can
-	// store before either records — and assign it from the ledger's sequence.
+	// seq counts the rows stored for a slot whose entry is not known yet, so
+	// release can still order them. A row the shell stored carries the seq of
+	// the ledger entry that recorded it instead (see recorded): two requests can
+	// store their rows in one order and be recorded in the other, and the row a
+	// state names is the one recorded last.
 	seq uint64
 	// held is the member row each request using it is holding, so a name
 	// minted for a request that records nothing is released when the last
@@ -48,12 +47,24 @@ type Content struct {
 
 // rowOwner is what names a row of text: the slot whose state names it, the
 // member whose request stored it, and a sequence that orders it against the
-// other rows of the slot. A later request stores a higher sequence; see the
-// comment on Content.seq.
+// other rows of the slot. A row the ledger has recorded carries the seq of the
+// entry that recorded it, which is the order a decision's state names it in;
+// see Content.recorded and Content.seq.
 type rowOwner struct {
-	slot   string
-	member Member
-	seq    uint64
+	slot     string
+	member   Member
+	seq      uint64
+	recorded int64
+}
+
+// after reports whether o replaced p: the ledger recorded o after it recorded
+// p, so p is not the row a decision's state names. A row whose entry is not
+// known yet is ordered by when it was stored, which is all that is known of it.
+func (o rowOwner) after(p rowOwner) bool {
+	if o.recorded > 0 && p.recorded > 0 {
+		return o.recorded > p.recorded
+	}
+	return o.seq > p.seq
 }
 
 // memberHold is one member mapping while requests are using it. A row no
@@ -138,11 +149,11 @@ func (c *Content) IndexedText(title, rationale Ref) string {
 // ledger's entries still name the refs and the stream still loads and
 // verifies, because it never held what was deleted.
 //
-// The newest row of a slot releases the rows that slot replaced — the old
-// question an edit replaced, the earlier body a member overwrote — so deleting
-// the row a decision's current state names erases the text it superseded too.
-// Deleting an older row releases only that row: a later row was not replaced by
-// it, and may be another member's text that the current state still names.
+// The row a decision's current state names — the one the ledger recorded last
+// in its slot — releases the rows that slot replaced: the old question an edit
+// replaced, the earlier body a member overwrote. Deleting an older row releases
+// only that row: a later row was not replaced by it, and may be another member's
+// text that the current state still names.
 func (c *Content) Delete(refs ...Ref) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -151,8 +162,29 @@ func (c *Content) Delete(refs ...Ref) {
 	}
 }
 
-// release deletes ref and, when ref is the newest row of a slot, the older
-// rows that slot replaced. A row a later request stored replaces ref rather
+// recorded stamps rows with the seq of the ledger entry that recorded them.
+// That entry, not the order the rows were stored in, is what makes a row the
+// one a decision's current state names: the shell stores a request's text
+// before the ledger records the message that names it, so two requests for one
+// slot can store in one order and be recorded in the other. The shell calls
+// this with the entry Handle returned, once the message is recorded; a row it
+// never reaches — a request refused or whose outcome is unknown — keeps the
+// order it was stored in.
+func (c *Content) recorded(entry int64, refs ...Ref) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, ref := range refs {
+		owner, ok := c.owner[ref]
+		if !ok {
+			continue
+		}
+		owner.recorded = entry
+		c.owner[ref] = owner
+	}
+}
+
+// release deletes ref and, when ref is the row a decision's state names, the
+// older rows that slot replaced. A row recorded after ref replaces it rather
 // than being replaced by it, so it is left for whoever the state names to
 // erase. c.mu must be held.
 func (c *Content) release(ref Ref) {
@@ -166,7 +198,7 @@ func (c *Content) release(ref Ref) {
 		return
 	}
 	for _, o := range c.owner {
-		if o.slot == owner.slot && o.seq > owner.seq {
+		if o.slot == owner.slot && o.after(owner) {
 			// ref was replaced, so it is not the row a state can name; the
 			// rows it superseded are still this later row's to release.
 			return
