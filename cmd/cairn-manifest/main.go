@@ -194,9 +194,32 @@ func Incompatible(old, m *Manifest) []string {
 		sumsNow[c.Sum] = true
 	}
 	base := map[string]bool{}
+	baseSums := map[string]bool{}
 	for _, c := range old.Codecs {
 		base[c.key()] = true
+		baseSums[c.Sum] = true
 	}
+	// renamedInto records, for each old sum this manifest no longer declares,
+	// the sums its codecs would be paired with by name. A rename carries every
+	// codec of the old sum into one new sum; a rename that also moves a codec
+	// spreads them over more than one, and then no new sum's codec decodes
+	// what the old one stored. The target is decided for the sum as a whole
+	// because a codec on its own looks exactly like a renamed one.
+	renamedInto := map[string]map[string]bool{}
+	for _, was := range old.Codecs {
+		if _, ok := now[was.key()]; ok || sumsNow[was.Sum] {
+			continue
+		}
+		same := byName[was.Name]
+		if len(same) != 1 || base[same[0].key()] {
+			continue
+		}
+		if renamedInto[was.Sum] == nil {
+			renamedInto[was.Sum] = map[string]bool{}
+		}
+		renamedInto[was.Sum][same[0].Sum] = true
+	}
+	splitReported := map[string]bool{}
 	var problems []string
 	for _, was := range old.Codecs {
 		c, ok := now[was.key()]
@@ -216,14 +239,27 @@ func Incompatible(old, m *Manifest) []string {
 			// moved into another one, and the entries it stored were decoded
 			// through the codec of the sum it left, which no longer has the
 			// name, so they can't be read.
+			//
+			// A sum that is gone was renamed only if every codec of it landed
+			// in one sum the base did not declare. If they were split across
+			// several, or folded into a sum the base already declared, then the
+			// sum the entries were stored through is gone and no re-spelling
+			// replaced it, so they can't be read either -- renamedInto says
+			// which sums its codecs went to.
 			same := byName[was.Name]
 			candidate := len(same) == 1 && !base[same[0].key()]
 			switch {
-			case candidate && !sumsNow[was.Sum]:
-				c, ok = same[0], true
 			case candidate && sumsNow[was.Sum]:
 				problems = append(problems, fmt.Sprintf("%s moved from sum %s to %s, so the codec it left can no longer decode the entries it stored", was.Name, was.Sum, same[0].Sum))
 				continue
+			case candidate && (len(renamedInto[was.Sum]) > 1 || baseSums[same[0].Sum]):
+				if !splitReported[was.Sum] {
+					splitReported[was.Sum] = true
+					problems = append(problems, describeBrokenRename(was.Sum, same[0].Sum, renamedInto[was.Sum], old.Codecs))
+				}
+				continue
+			case candidate:
+				c, ok = same[0], true
 			}
 		}
 		switch {
@@ -268,6 +304,30 @@ func Incompatible(old, m *Manifest) []string {
 		}
 	}
 	return problems
+}
+
+// describeBrokenRename names the codecs stranded when the sum they were stored
+// through is gone and no re-spelling replaced it: a rename whose codecs were
+// split across several sums, or a sum folded into one the base already
+// declared. Either way no new sum's codec holds every entry the old one
+// decoded.
+func describeBrokenRename(sum, target string, into map[string]bool, codecs []Codec) string {
+	var names []string
+	for _, c := range codecs {
+		if c.Sum == sum {
+			names = append(names, c.Name)
+		}
+	}
+	slices.Sort(names)
+	if len(into) == 1 {
+		return fmt.Sprintf("sum %s is gone and its codecs were moved into %s, a sum the base already declares, so the codec the entries were stored through can no longer decode them: %s", sum, target, strings.Join(names, ", "))
+	}
+	sums := make([]string, 0, len(into))
+	for s := range into {
+		sums = append(sums, s)
+	}
+	slices.Sort(sums)
+	return fmt.Sprintf("sum %s was renamed, but its codecs were split across %s, so the codec the entries were stored through can no longer decode them: %s", sum, strings.Join(sums, ", "), strings.Join(names, ", "))
 }
 
 // describeBuild names a build constraint in a -base message; an empty one
@@ -397,29 +457,73 @@ func canonicalFields(fields []string) []string {
 	return out
 }
 
-// canonicalShape returns shape with the members of every struct it holds
-// sorted, so reordering a nested struct's fields leaves it unchanged. The
-// walk is recursive because a member's shape may hold structs of its own, and
-// it counts brackets rather than searching for ", " because a generic type
-// name or a function signature holds commas that do not separate members.
-func canonicalShape(shape string) string {
+// canonicalShape returns a rendered field entry with the members of every
+// struct it holds sorted, so reordering a nested struct's fields leaves it
+// unchanged. The walk is recursive because a member's shape may hold structs of
+// its own, and it counts brackets rather than searching for ", " because a
+// generic type name or a function signature holds commas that do not separate
+// members.
+//
+// An entry is "name: shape", and a JSON name may legally hold "{" or "[" (see
+// isValidTag), so the name is not structure. Starting the walk at the entry's
+// first "{" put it inside such a name, where the brackets never match and the
+// members went unsorted: a harmless reorder was then reported as a wire
+// change. The walk starts at the shape instead, found by shapeStart.
+func canonicalShape(entry string) string {
+	prefix, shape := "", entry
+	if at, ok := shapeStart(entry); ok {
+		prefix, shape = entry[:at], entry[at:]
+	}
 	open := strings.IndexByte(shape, '{')
 	if open < 0 {
-		return shape
+		return entry
 	}
 	close, ok := matchingClose(shape, open)
 	if !ok {
-		// A shape the shaper does not normally produce: a JSON tag may hold "{",
-		// which makes the rendering ambiguous. Compare it as it is rather than
-		// risk folding two shapes that are not the same one.
-		return shape
+		// A shape the shaper does not normally produce: a JSON name nested in
+		// it may hold "{", which makes the rendering ambiguous. Compare it as it
+		// is rather than risk folding two shapes that are not the same one.
+		return entry
 	}
 	members := splitMembers(shape[open+1 : close])
 	for i, m := range members {
 		members[i] = canonicalShape(m)
 	}
 	slices.Sort(members)
-	return shape[:open] + "{" + strings.Join(members, ", ") + "}" + canonicalShape(shape[close+1:])
+	return prefix + shape[:open] + "{" + strings.Join(members, ", ") + "}" + canonicalShape(shape[close+1:])
+}
+
+// shapeStart returns where the shape begins in a rendered field entry,
+// "name: shape". A shape is a rendered type expression, so its brackets are
+// balanced, while the name may hold "{", "[" or even ": " itself. The shape is
+// therefore what follows the last ": " the rest of the entry balances from: a
+// ": " inside the shape stands inside a bracket, so what follows it has
+// unmatched closers and cannot qualify.
+func shapeStart(entry string) (int, bool) {
+	start := -1
+	for i := 0; i+2 <= len(entry); i++ {
+		if entry[i] == ':' && entry[i+1] == ' ' && balanced(entry[i+2:]) {
+			start = i + 2
+		}
+	}
+	return start, start >= 0
+}
+
+// balanced reports whether every bracket s opens is closed again.
+func balanced(s string) bool {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '{', '[', '(':
+			depth++
+		case '}', ']', ')':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return depth == 0
 }
 
 // matchingClose returns the index of the bracket that closes the one at open.

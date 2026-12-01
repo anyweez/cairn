@@ -322,6 +322,12 @@ divergences, err := accounts.VerifyAll(ctx) // would today's code decide the sam
   which says the message may be in the ledger. A caller that holds data the
   entry would name keeps it, the same as for `ErrRecorded`, because the entry
   may point at it and a close is not a rollback.
+
+  A caller that gives up on its own request gets one of those two answers by
+  the same rule. If its message is still waiting its turn, nothing has
+  recorded it, so the error is the caller's own context error. If a group has
+  already taken it, that group may still commit it, so the error wraps
+  `ErrUnknownOutcome`.
 - **Replay verification.** `Aggregate.Verify` re-decides every stored message
   with today's code and reports each divergence. State between messages comes
   from the stored events, so one divergence doesn't cascade. A stored result
@@ -441,7 +447,8 @@ entries already in the ledger unreadable.
 `Handle` costs two round trips to Postgres, and one stream's lock is held for
 about one and a half of them, so throughput depends mostly on the link's
 latency and the connection pool's size. Set the pool size explicitly:
-pgxpool's default of 4 connections caps throughput long before anything else.
+pgxpool's default is the greater of 4 connections and the number of CPUs, which
+on a 4-CPU host caps throughput long before anything else.
 A store also keeps recently used streams' state in memory, so a message to a
 cached stream costs one round trip. Messages that arrive together for one
 stream are recorded in one transaction. That pays most when each stream's

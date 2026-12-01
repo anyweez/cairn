@@ -10,13 +10,14 @@ import (
 // only.
 //
 // The ledger encodes the caller's message and gives Decide the value decoded
-// back from that envelope, so every Decide call starts from the message as it
-// was sent (ledger/message_as_sent_test.go is the contract), and the entry that
-// is stored holds the message as sent. D1 compares two calls, so each must get
-// its own copy of that value; D6 round-trips the value itself. Handed one live
-// message, a Decide that normalises a field in place would change the input its
-// second call receives, and rewrite the message D6 compares against what the
-// codec kept: two false verdicts about a decider the ledger supports.
+// back from that envelope, so every Decide call starts from its own copy of the
+// value that envelope decodes to (ledger/message_as_sent_test.go is the
+// contract), and the entry that is stored holds the message as sent. D1 compares
+// two calls, so each must get its own copy of that value; D6 round-trips the
+// value itself. Handed one live message, a Decide that normalises a field in
+// place would change the input its second call receives, and rewrite the message
+// D6 compares against what the codec kept: two false verdicts about a decider
+// the ledger supports.
 //
 // The same isolation is what a rule's check, a refinement model and the
 // Messages generator get: the run hands each callback a clone of the state,

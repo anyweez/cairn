@@ -26,8 +26,11 @@ awk '
 ' "$repo/README.md" > "$tmp/demo.part"
 
 if ! grep -q 'type Account struct' "$tmp/demo.part"; then
-  echo "could not find the README's demo decider" >&2
-  exit 2
+  # The README's demo is the decider this check is written against, not a host
+  # capability: a README that no longer carries it is a regression, so this
+  # fails rather than skipping. 77 is only for a host that cannot check here.
+  echo "FAIL: README.md no longer carries the demo decider this check exercises" >&2
+  exit 1
 fi
 
 {

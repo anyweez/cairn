@@ -109,3 +109,29 @@ func TestAReplayThatEndsElsewhereStillFailsWhenAnEventIsRewritten(t *testing.T) 
 			spectest.Replayable.ID, err, failed, msg)
 	}
 }
+
+// An event the codec cannot store is D6's report, naming the value. The run
+// still has to fold something, so it folds the event as Decide produced it and
+// the replay folds the same value: the failure is the codec's, not a divergence
+// D5 invented to explain it.
+func TestAnUnstorableEventIsReportedByD6(t *testing.T) {
+	events := codec.New[replayCodecEvent]()
+	codec.Register[replayCodecEvent](events, "replay_unstorable_event", 1)
+	m := spectest.Machine[int, int, int, replayCodecEvent, struct{}]{
+		Decider: cairn.Decider[int, int, int, replayCodecEvent, struct{}]{
+			Initial: func() int { return 0 },
+			Decide: func(total int, n int) cairn.Decision[int, replayCodecEvent, struct{}] {
+				text := "bad\xff"
+				return cairn.Accept[int, replayCodecEvent, struct{}](total+n, []replayCodecEvent{{N: n, Text: &text}})
+			},
+			Evolve: func(total int, e replayCodecEvent) int { return total + e.N },
+		},
+		Messages: func(t *rapid.T, _ int) int { return rapid.IntRange(1, 10).Draw(t, "n") },
+		Codecs:   &codec.Set[int, int, replayCodecEvent, struct{}]{Events: events},
+	}
+	msg, failed, err := spectest.Fails(t, m.Check)
+	if err != nil || !failed || !strings.Contains(msg, spectest.Encodable.ID+" violated") {
+		t.Fatalf("an event the codec cannot store must be reported by %s, got err=%v failed=%v:\n%s",
+			spectest.Encodable.ID, err, failed, msg)
+	}
+}
