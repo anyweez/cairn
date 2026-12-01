@@ -110,65 +110,100 @@ func (x *extractor) packagePathOf(dir string) string {
 func (x *extractor) constrainedItems(f *ast.File, pkg string) []string {
 	local := localImports(f)
 	var items []string
-	add := func(format string, args ...any) { items = append(items, fmt.Sprintf(format, args...)) }
 	for _, decl := range f.Decls {
 		switch d := decl.(type) {
 		case *ast.GenDecl:
 			switch d.Tok {
 			case token.CONST:
-				for _, spec := range d.Specs {
-					vs, ok := spec.(*ast.ValueSpec)
-					if !ok {
-						continue
-					}
-					for _, ident := range vs.Names {
-						if what := x.constUses[constKey{pkg: pkg, name: ident.Name}]; len(what) > 0 {
-							add("declares constant %s, which %s uses", ident.Name, strings.Join(sortedKeys(what), " and "))
-						}
-					}
-				}
+				items = append(items, x.constItems(d, pkg)...)
 			case token.VAR:
-				for _, spec := range d.Specs {
-					vs, ok := spec.(*ast.ValueSpec)
-					if !ok {
-						continue
-					}
-					for i, ident := range vs.Names {
-						var value ast.Expr
-						if i < len(vs.Values) {
-							value = vs.Values[i]
-						}
-						switch {
-						case namedExpr(vs.Type, local, specPath, "Rule") || ruleValueOf(value, local):
-							add("declares rule %s", ident.Name)
-						case namedExpr(vs.Type, local, fsmPath, "Table") || tableValueOf(value, local):
-							add("declares table %s.%s", pkg, ident.Name)
-						}
-					}
-				}
+				items = append(items, x.varItems(d, local, pkg)...)
 			case token.TYPE:
-				for _, spec := range d.Specs {
-					ts, ok := spec.(*ast.TypeSpec)
-					if !ok {
-						continue
-					}
-					if codecs := x.shapeRef[typeKey{pkg: pkg, name: ts.Name.Name}]; len(codecs) > 0 {
-						add("declares type %s, which the stored shape of %s reaches", ts.Name.Name, strings.Join(sortedKeys(codecs), ", "))
-					}
-				}
+				items = append(items, x.typeItems(d, pkg)...)
 			}
 		case *ast.FuncDecl:
-			if d.Recv == nil || (d.Name.Name != "MarshalJSON" && d.Name.Name != "MarshalText") {
-				continue
-			}
-			for _, field := range d.Recv.List {
-				recv := receiverName(field.Type)
-				if codecs := x.shapeRef[typeKey{pkg: pkg, name: recv}]; len(codecs) > 0 {
-					add("declares method %s.%s, which the stored shape of %s depends on", recv, d.Name.Name, strings.Join(sortedKeys(codecs), ", "))
-				}
+			if item := x.methodItem(d, pkg); item != "" {
+				items = append(items, item)
 			}
 		}
 	}
+	return append(items, callItems(f, local)...)
+}
+
+// constItems names the constants the spec reads that d declares.
+func (x *extractor) constItems(d *ast.GenDecl, pkg string) []string {
+	var items []string
+	for _, spec := range d.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		for _, ident := range vs.Names {
+			if what := x.constUses[constKey{pkg: pkg, name: ident.Name}]; len(what) > 0 {
+				items = append(items, fmt.Sprintf("declares constant %s, which %s uses", ident.Name, strings.Join(sortedKeys(what), " and ")))
+			}
+		}
+	}
+	return items
+}
+
+// varItems names the rules and tables d declares.
+func (x *extractor) varItems(d *ast.GenDecl, local map[string]string, pkg string) []string {
+	var items []string
+	for _, spec := range d.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		for i, ident := range vs.Names {
+			var value ast.Expr
+			if i < len(vs.Values) {
+				value = vs.Values[i]
+			}
+			switch {
+			case namedExpr(vs.Type, local, specPath, "Rule") || ruleValueOf(value, local):
+				items = append(items, "declares rule "+ident.Name)
+			case namedExpr(vs.Type, local, fsmPath, "Table") || tableValueOf(value, local):
+				items = append(items, "declares table "+pkg+"."+ident.Name)
+			}
+		}
+	}
+	return items
+}
+
+// typeItems names the types d declares that a stored shape reaches.
+func (x *extractor) typeItems(d *ast.GenDecl, pkg string) []string {
+	var items []string
+	for _, spec := range d.Specs {
+		ts, ok := spec.(*ast.TypeSpec)
+		if !ok {
+			continue
+		}
+		if codecs := x.shapeRef[typeKey{pkg: pkg, name: ts.Name.Name}]; len(codecs) > 0 {
+			items = append(items, fmt.Sprintf("declares type %s, which the stored shape of %s reaches", ts.Name.Name, strings.Join(sortedKeys(codecs), ", ")))
+		}
+	}
+	return items
+}
+
+// methodItem names the marshaler d declares on a type a stored shape reaches,
+// or "" when d is not one.
+func (x *extractor) methodItem(d *ast.FuncDecl, pkg string) string {
+	if d.Recv == nil || (d.Name.Name != "MarshalJSON" && d.Name.Name != "MarshalText") {
+		return ""
+	}
+	for _, field := range d.Recv.List {
+		recv := receiverName(field.Type)
+		if codecs := x.shapeRef[typeKey{pkg: pkg, name: recv}]; len(codecs) > 0 {
+			return fmt.Sprintf("declares method %s.%s, which the stored shape of %s depends on", recv, d.Name.Name, strings.Join(sortedKeys(codecs), ", "))
+		}
+	}
+	return ""
+}
+
+// callItems names the codec registrations and upcasters f makes.
+func callItems(f *ast.File, local map[string]string) []string {
+	var items []string
 	ast.Inspect(f, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
@@ -176,9 +211,9 @@ func (x *extractor) constrainedItems(f *ast.File, pkg string) []string {
 		}
 		switch {
 		case selectorFrom(call.Fun, local, codecPath, "Register") || dotCall(call.Fun, local, codecPath, "Register"):
-			add("declares a codec registration%s", registeredName(call))
+			items = append(items, "declares a codec registration"+registeredName(call))
 		case upcastCall(call.Fun):
-			add("declares an upcaster registration%s", registeredName(call))
+			items = append(items, "declares an upcaster registration"+registeredName(call))
 		}
 		return true
 	})
