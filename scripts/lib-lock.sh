@@ -137,6 +137,12 @@ _lock_owned_by_me() {
 # caller's to delete.
 _lock_takeover() {
   local dir=$1 pid=$2 parent=${1%/*} stale="$1.stale.$$" moved
+  # Look at the name once more, as late as possible: the caller decided from a
+  # read of it, and a holder can have recorded itself since. A different PID
+  # here is that holder, and its lock is not this caller's to move.
+  if [ "$(readlink "$dir" 2>/dev/null || true)" != "$pid" ]; then
+    return 2
+  fi
   if ! mv "$dir" "$stale" 2>/dev/null; then
     # A move that failed with the link still at the name cannot succeed on a
     # later attempt unless the name changed under it, which is a retry: report
@@ -153,8 +159,13 @@ _lock_takeover() {
   fi
   moved=$(readlink "$stale" 2>/dev/null || true)
   if [ "$moved" != "$pid" ]; then
-    [ -L "$dir" ] || mv "$stale" "$dir" 2>/dev/null || true
-    rm -f "$stale" 2>/dev/null || true
+    # The link that moved names another PID, so it was created after this
+    # caller read the stale one. It is a live lock and not this caller's to
+    # delete, so it goes back to the name even when another caller has taken
+    # the name in the meantime: replacing that link is what keeps the moved
+    # holder's lock, and a caller that took the name in the window reads it
+    # back and sees it is not its own.
+    mv "$stale" "$dir" 2>/dev/null || true
     return 2
   fi
   rm -f "$stale" 2>/dev/null || true
@@ -284,7 +295,17 @@ lock_acquire() {
 }
 
 lock_release() {
+  local parked
   if [ -n "${_lock_held:-}" ]; then
+    # A takeover that is taking this lock over has moved this caller's link
+    # aside to $dir.stale.<taker>, where the name no longer points at it. It is
+    # still this caller's lock, so it is removed there too, rather than left
+    # for the takeover to put back as a lock nobody holds.
+    for parked in "$_lock_dir".stale.*; do
+      [ -L "$parked" ] || continue
+      [ "$(readlink "$parked" 2>/dev/null || true)" = "$$" ] || continue
+      rm -f "$parked" 2>/dev/null || true
+    done
     # Remove the lock this caller took, not whatever the name holds now: a lock
     # taken over while this caller worked belongs to its new holder.
     if [ "$(readlink "$_lock_dir" 2>/dev/null || true)" = "$$" ]; then

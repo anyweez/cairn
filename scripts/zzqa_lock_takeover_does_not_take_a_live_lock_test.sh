@@ -131,4 +131,28 @@ for leftover in "$live_lock".stale.*; do
   [ -e "$leftover" ] && failed "the takeover left its move-aside link behind"
 done
 
+# The same, with a caller taking the name in the window between the takeover's
+# rename and its re-read. The moved link is a live holder's, so it goes back to
+# the name and replaces the intruder's link; deleting it instead would leave the
+# intruder holding a lock the moved holder is inside.
+intruded_lock=$tmp/$lock_name-intruded.lock
+ln -s "$live_pid" "$intruded_lock"
+mkdir "$tmp/mvbin"
+cat >"$tmp/mvbin/mv" <<EOF
+#!/usr/bin/env bash
+"$real_mv" "\$@"
+if [ "\${1:-}" = "$intruded_lock" ]; then
+  ln -s 4242 "$intruded_lock" 2>/dev/null || true
+fi
+EOF
+chmod +x "$tmp/mvbin/mv"
+PATH="$tmp/mvbin:$PATH" bash -c '. "$1"; _lock_takeover "$2" 99999999' _ \
+  "$root/scripts/lib-lock.sh" "$intruded_lock"
+takeover_status=$?
+if [ "$takeover_status" != 2 ]; then
+  failed "a takeover whose link named a live holder went on instead of backing off (status $takeover_status)"
+fi
+[ "$(readlink "$intruded_lock" 2>/dev/null)" = "$live_pid" ] ||
+  failed "the takeover left the intruder's link at the name instead of the moved live lock"
+
 echo "PASS: the delayed takeover did not put two callers inside the lock"

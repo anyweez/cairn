@@ -135,3 +135,22 @@ old_holder=
   fail "a caller whose lock was taken over deleted the new holder's lock"
 
 echo "ok: a taken-over caller's release leaves the new holder's lock alone"
+
+# A release must remove its own link wherever a takeover has parked it. A
+# takeover renames the lock aside before it has finished deciding, so the name
+# can already point at another caller's lock while this caller's link sits at
+# $dir.stale.<taker>; leaving it there would let the takeover put back a lock
+# nobody holds.
+parked=$tmp/$name-parked.lock
+TMPDIR=$tmp bash -c '
+  . "$1"
+  ln -s "$$" "$2"
+  ln -s "$$" "$2.stale.777"
+  _lock_dir=$2
+  _lock_held=1
+  lock_release
+' _ "$here/lib-lock.sh" "$parked"
+[ -L "$parked" ] && fail "a release left its own lock at the name"
+[ -L "$parked.stale.777" ] && fail "a release left its own link where a takeover had parked it"
+
+echo "ok: a release removes its own link even when a takeover has moved it aside"
