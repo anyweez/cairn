@@ -1,19 +1,20 @@
 package main
 
 import (
-	"slices"
+	"strings"
 	"testing"
 )
 
-// An import-path pattern that matches the whole module must read the same files
-// as "./...": a package whose only file a build constraint excludes from the
-// host is part of the module's spec, and its codecs, rules and tables belong in
-// the manifest whichever spelling of the pattern selected the packages.
+// A package whose only files a build constraint selects has its registrations
+// in those files, so the manifest cannot state them for the module: on a host
+// whose build excludes the package the codec is missing, and on one whose build
+// includes it the same tree records a different spec. The refusal must not
+// depend on how the pattern that selected the module is spelled: "./..." and the
+// module's own import-path wildcard both see the same files, and both must
+// refuse them naming the constrained file.
 //
-// unread() walks the module's Go files only when the pattern list contains the
-// literal "./...", so the import-path spelling sees neither the package (which
-// is absent from the host's build) nor an IgnoredFiles entry for it, and the
-// extractor silently writes a manifest without the registration.
+// A pattern that deliberately selects part of the module keeps recording only
+// that part, which TestANarrowPatternDoesNotReadTheRestOfTheModule holds.
 func TestQAImportPathPatternReadsBuildConstrainedPackage(t *testing.T) {
 	dir := writeModule(t, `module example.com/pattern
 
@@ -37,7 +38,9 @@ var Events = codec.New[Event]()
 
 func init() { codec.Register[Common](Events, "pattern.common", 1) }
 `,
-		"platform/event_darwin.go": `package platform
+		"platform/event_darwin.go": `//go:build darwin
+
+package platform
 
 import "github.com/anyweez/cairn/codec"
 
@@ -52,24 +55,21 @@ var Events = codec.New[Event]()
 func init() { codec.Register[Native](Events, "pattern.platform", 1) }
 `,
 	})
-	want := []string{"pattern.common", "pattern.platform"}
 
-	// The module is valid: the per-directory spelling reads both registrations.
-	dot, err := Extract(dir, "./...")
-	if err != nil {
-		t.Fatalf("extracting with ./...: %v", err)
+	var msgs []string
+	for _, pattern := range []string{"./...", "example.com/pattern/..."} {
+		_, err := Extract(dir, pattern)
+		if err == nil {
+			t.Fatalf("%s recorded a package's spec as the module's although a build constraint selects its only file", pattern)
+		}
+		for _, want := range []string{"platform/event_darwin.go", "//go:build darwin", "pattern.platform"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", pattern, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
 	}
-	if got := codecNames(dot); !slices.Equal(got, want) {
-		t.Fatalf("the fixture is wrong: ./... has codecs %v, want %v", got, want)
-	}
-
-	// The import-path spelling matches the same packages, so it must find the
-	// same declarations.
-	byPath, err := Extract(dir, "example.com/pattern/...")
-	if err != nil {
-		t.Fatalf("extracting with example.com/pattern/...: %v", err)
-	}
-	if got := codecNames(byPath); !slices.Equal(got, want) {
-		t.Errorf("an import-path pattern silently left a build-constrained package out of the manifest: got %v, want %v", got, want)
+	if msgs[0] != msgs[1] {
+		t.Errorf("the two spellings of the whole-module pattern refuse differently:\n%s\n---\n%s", msgs[0], msgs[1])
 	}
 }

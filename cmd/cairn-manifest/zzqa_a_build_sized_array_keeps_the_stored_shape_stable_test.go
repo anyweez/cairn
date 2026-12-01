@@ -2,15 +2,13 @@ package main
 
 // An array field whose length comes from a build-dependent constant is a
 // different JSON shape on each platform. The registered type is declared once,
-// so the declarations the shape resolves through are identical; only the
-// constant that sizes the array differs. Extract records the inherited build's
-// shape and never compares it with the shape another build gives the same
-// registration, so one tree produces two manifests and -base reports the
-// platform difference as an unversioned wire change.
+// so the declaration is identical; only the constant that sizes the array
+// differs. The manifest records no build for a shape, so the extractor refuses
+// the files that declare the constant, naming it and the stored type it sizes,
+// rather than recording the host's length.
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -56,33 +54,20 @@ const Size = 8
 `,
 	})
 
-	linux, linuxErr := extractFor(t, dir, "linux")
-	darwin, darwinErr := extractFor(t, dir, "darwin")
-	if linuxErr != nil || darwinErr != nil {
-		// Refusing is the other correct answer: the tool says what it could not
-		// state rather than writing a manifest that only describes one host.
-		for _, err := range []error{linuxErr, darwinErr} {
-			if err != nil && !strings.Contains(err.Error(), "size_linux.go") &&
-				!strings.Contains(err.Error(), "size_other.go") &&
-				!strings.Contains(err.Error(), "Size") {
-				t.Fatalf("refused without naming the declaration it could not state: %v", err)
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		_, err := extractFor(t, dir, goos)
+		if err == nil {
+			t.Fatalf("%s: one build's array length was recorded as the module's stored shape", goos)
+		}
+		for _, want := range []string{"size_linux.go", "size_other.go", "Size", "sizecast.recorded"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
 			}
 		}
-		return
+		msgs = append(msgs, err.Error())
 	}
-
-	fields := func(m *Manifest) []string {
-		t.Helper()
-		for _, c := range m.Codecs {
-			if c.Name == "sizecast.recorded" {
-				return c.Fields
-			}
-		}
-		t.Fatal("the manifest does not record sizecast.recorded")
-		return nil
-	}
-	linuxFields, darwinFields := fields(linux), fields(darwin)
-	if !slices.Equal(linuxFields, darwinFields) {
-		t.Fatalf("one tree records a different stored shape on each host:\n  linux:  %q\n  darwin: %q", linuxFields, darwinFields)
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
 	}
 }

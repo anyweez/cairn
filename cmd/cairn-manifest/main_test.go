@@ -192,9 +192,10 @@ func TestExtractRefusesToGuess(t *testing.T) {
 	}
 }
 
-// A registration repeated in files one build includes together is a duplicate
-// even when the second file is also constrained: every linux/amd64 build sees
-// both calls.
+// A registration in a file a build constraint selects is refused, whether it is
+// the only one or repeated in another build's file: the manifest states one spec
+// for the module and records no build for a stored shape. Two such files are
+// refused together, each with its own constraint.
 func TestExtractRefusesCodecRegisteredInBuildsOneBuildSelects(t *testing.T) {
 	dir := codecBuildModule(t, codecBuildEvents+codecBuildCreated, map[string]string{
 		"linux.go": registerOnlyInBuild("linux", "Created", 1),
@@ -202,56 +203,35 @@ func TestExtractRefusesCodecRegisteredInBuildsOneBuildSelects(t *testing.T) {
 	})
 	_, err := Extract(dir, "./...")
 	if err == nil {
-		t.Fatal("a codec registered in two files one build includes together must be refused")
+		t.Fatal("a codec registered in a build-constrained file must be refused")
 	}
-	for _, want := range []string{"builds.created", "is also registered at", "linux.go", "amd64.go"} {
+	// One build includes both files, so the duplicate is caught by the reading
+	// itself; a build that included only one would refuse the file's constraint.
+	for _, want := range []string{"builds.created", "linux.go", "amd64.go"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing %q in:\n%v", want, err)
 		}
 	}
 }
 
-// Two calls no build includes together are one registration only when they say
-// the same thing. A different version, type or field shape is refused naming
-// both files and the disagreement, rather than folded into one entry.
+// Two registrations of one name in files no build includes together say
+// different things, and the manifest cannot state both. The refusal is the
+// constrained files themselves, so it does not depend on reading a build the
+// host does not make.
 func TestExtractRefusesCodecRegistrationsThatDisagree(t *testing.T) {
 	path := "Path string `json:\"path\"`"
-	for _, tc := range []struct {
-		name           string
-		linux, windows string
-		want           []string
-	}{
-		{
-			"version",
-			registerInBuild("linux", "Created", path, 1),
-			registerInBuild("windows", "Created", path, 2),
-			[]string{"version 1", "version 2"},
-		},
-		{
-			"type",
-			registerInBuild("linux", "Created", path, 1),
-			registerInBuild("windows", "Published", path, 1),
-			[]string{"example.com/builds.Created", "example.com/builds.Published", "type "},
-		},
-		{
-			"field shape",
-			registerInBuild("linux", "Created", path, 1),
-			registerInBuild("windows", "Created", "Name string `json:\"name\"`", 1),
-			[]string{"fields [", "path: string", "name: string"},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := codecBuildModule(t, codecBuildEvents, map[string]string{"linux.go": tc.linux, "windows.go": tc.windows})
-			_, err := Extract(dir, "./...")
-			if err == nil {
-				t.Fatal("codec registrations that disagree under one name must be refused")
-			}
-			for _, want := range append([]string{"builds.created", "linux.go", "windows.go", "disagree"}, tc.want...) {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("missing %q in:\n%v", want, err)
-				}
-			}
-		})
+	dir := codecBuildModule(t, codecBuildEvents, map[string]string{
+		"linux.go":   registerInBuild("linux", "Created", path, 1),
+		"windows.go": registerInBuild("windows", "Created", path, 2),
+	})
+	_, err := Extract(dir, "./...")
+	if err == nil {
+		t.Fatal("codec registrations in platform files must be refused")
+	}
+	for _, want := range []string{"builds.created", "declares a codec registration", "linux.go", "//go:build linux", "windows.go", "//go:build windows"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("missing %q in:\n%v", want, err)
+		}
 	}
 }
 
@@ -526,19 +506,29 @@ func TestRunWritesTheManifestWhenTheBasePasses(t *testing.T) {
 	}
 }
 
-// A platform's own file must not read as a removal: the base was written by a
-// host that built a different set of files, and the tree is correct on both.
+// A platform's own file is refused on every host, so there is no pair of
+// platform-specific manifests for -base to compare: the base a Linux host writes
+// and the manifest a Darwin host writes would disagree about which stored types
+// exist, which is exactly what -base reports as a removal.
 func TestRunChecksTheBaseAcrossPlatforms(t *testing.T) {
 	dir := constrainedModule(t)
 
-	t.Setenv("GOOS", "linux")
-	if err := run(dir, "linux.yaml", "", []string{"./..."}); err != nil {
-		t.Fatalf("writing the base on linux: %v", err)
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: a module whose stored types are declared per platform produced a manifest", goos)
+		}
+		for _, want := range []string{"constrained.linux", "constrained.other", "constrained.darwin_only"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
 	}
-
-	t.Setenv("GOOS", "darwin")
-	if err := run(dir, "darwin.yaml", filepath.Join(dir, "linux.yaml"), []string{"./..."}); err != nil {
-		t.Fatalf("the manifest generated on darwin reports the base's stored types as broken: %v", err)
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
 	}
 }
 

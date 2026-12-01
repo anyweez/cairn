@@ -1,29 +1,17 @@
 package main
 
 // An upcaster is where a stored type's old entries stay readable. The manifest
-// records that a codec has an upcaster from version N, but not which builds
-// register it, so moving the Upcast call from an unconstrained file into a
-// platform-tagged one leaves the module-wide manifest byte-identical and
-// -base passes -- while a deployment on the platform that lost it can no
-// longer decode the entries it already stored at that version.
+// records a codec's upcasters and no build for them, so an Upcast call in a file
+// a build constraint selects cannot be stated as the module's: it would claim a
+// path no single host has. The extractor refuses that file, naming the call and
+// its constraint, and refuses identically on either host.
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestQAUpcasterMovedBetweenBuildsFailsTheBaseCheck(t *testing.T) {
-	root, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	gomod := "module example.com/upcastmoved\n\ngo 1.26.0\n\nrequire github.com/anyweez/cairn v0.0.0\n\nreplace github.com/anyweez/cairn => " + root + "\n"
-
-	// events.go registers version 2 of the codec and does not itself register
-	// the upcaster from version 1, so the upcaster is the only thing that
-	// decides whether an entry written at version 1 can be read.
 	events := `package upcastmoved
 
 import "github.com/anyweez/cairn/codec"
@@ -60,65 +48,60 @@ func init() {
 `
 	}
 
-	// The previous release: version 2, with the upcaster from version 1
-	// registered in every build.
-	dir := writeModule(t, gomod, map[string]string{
+	dir := writeModule(t, `module example.com/upcastmoved
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"events.go":         events,
+		"upcast_windows.go": upcast("//go:build windows\n\n"),
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: an upcaster in a Windows-only file was recorded as the module's", goos)
+		}
+		for _, want := range []string{"upcast_windows.go", "//go:build windows", "moved.created"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+
+	// The control: the same upcaster in an unconstrained file extracts, so the
+	// refusal is about the constraint and not about the call.
+	flat := writeModule(t, `module example.com/upcastmoved
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
 		"events.go": events,
 		"upcast.go": upcast(""),
 	})
-	base := filepath.Join(dir, "base.yaml")
-	if err := run(dir, "base.yaml", "", []string{"./..."}); err != nil {
-		t.Fatalf("writing the previous release's manifest: %v", err)
-	}
-
-	// Control: the previous release checked against its own manifest passes,
-	// so a failure below is about the move and not about the fixture.
-	if err := run(dir, "same.yaml", base, []string{"./..."}); err != nil {
-		t.Fatalf("the previous release must pass against its own manifest: %v", err)
-	}
-
-	// The new release moves the upcaster into a file built only on Windows.
-	// On every other platform the codec now has no path from version 1 to 2.
-	if err := os.Remove(filepath.Join(dir, "upcast.go")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "upcast_windows.go"), []byte(upcast("//go:build windows\n\n")), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Check what the extractor says: it still lists the upcaster, because the
-	// Windows file is read in a Windows build, but the manifest now records
-	// that version 1 is upcast only there. That difference is what -base reads.
-	m, err := Extract(dir, "./...")
+	m, err := Extract(flat, "./...")
 	if err != nil {
-		t.Fatalf("extracting the new release: %v", err)
+		t.Fatalf("an unconstrained upcaster must be recorded: %v", err)
 	}
-	var recorded bool
+	var found bool
 	for _, c := range m.Codecs {
-		if c.Name != "moved.created" {
-			continue
-		}
-		for _, u := range c.UpcastBuilds {
-			recorded = recorded || u.Version == 1 && u.Build == "windows"
+		for _, u := range c.Upcasts {
+			found = found || u == 1
 		}
 	}
-	if !recorded {
-		t.Fatalf("the extractor records nothing about which build registers the upcaster, so -base cannot see the move: %+v", m.Codecs)
-	}
-
-	if err := run(dir, "new.yaml", base, []string{"./..."}); err == nil {
-		t.Fatal("moving the upcaster from version 1 into a Windows-only file passed -base, though every other platform can no longer decode the entries it already stored at version 1")
-	} else if !strings.Contains(err.Error(), "moved.created") {
-		t.Fatalf("-base failed for a reason that does not name the codec: %v", err)
-	}
-
-	// Control: removing the upcaster from every build is still caught, so a
-	// fix cannot pass by failing every base.
-	if err := os.Remove(filepath.Join(dir, "upcast_windows.go")); err != nil {
-		t.Fatal(err)
-	}
-	if err := run(dir, "new.yaml", base, []string{"./..."}); err == nil ||
-		!strings.Contains(err.Error(), "no upcaster from version 1") {
-		t.Fatalf("removing the upcaster from every build must still fail with the missing version, got %v", err)
+	if !found {
+		t.Errorf("the unconstrained upcaster is missing from the manifest: %+v", m.Codecs)
 	}
 }

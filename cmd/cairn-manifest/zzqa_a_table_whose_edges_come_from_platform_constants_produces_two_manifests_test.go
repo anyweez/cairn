@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -11,9 +10,10 @@ import (
 // A table can be declared once, in an unconstrained file, with its edge values
 // named by constants declared once per platform. Every build then has a table,
 // but not the same one. A table records no build in the manifest, so the tool
-// has to state the module's table or refuse; writing the host's table makes one
-// source tree produce two manifests and lets a change on the other platform
-// pass review unseen.
+// refuses the files that declare the constants, naming them and the table's
+// edges they decide; recording the host's table would make one source tree
+// produce two manifests and let a change on the other platform pass review
+// unseen.
 func TestATableWhoseEdgesComeFromPlatformConstantsDoesNotProduceTwoManifests(t *testing.T) {
 	root, err := filepath.Abs("../..")
 	if err != nil {
@@ -52,25 +52,21 @@ const (
 `,
 	})
 
-	var manifests [][]byte
+	var msgs []string
 	for _, goos := range []string{"linux", "darwin"} {
 		t.Setenv("GOOS", goos)
-		m, err := Extract(dir, "./...")
-		if err != nil {
-			// Refusing is the other acceptable answer: no manifest is written
-			// that silently states one platform's table for the whole module.
-			if !strings.Contains(err.Error(), "state_linux.go") && !strings.Contains(err.Error(), "state_other.go") {
-				t.Fatalf("extracting for %s refused without naming a platform file: %v", goos, err)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: one platform's table was recorded as the module's", goos)
+		}
+		for _, want := range []string{"state_linux.go", "state_other.go", "Start", "example.com/platformtable.Lifecycle"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
 			}
-			return
 		}
-		b, err := encode(m)
-		if err != nil {
-			t.Fatal(err)
-		}
-		manifests = append(manifests, b)
+		msgs = append(msgs, err.Error())
 	}
-	if !bytes.Equal(manifests[0], manifests[1]) {
-		t.Fatalf("one source tree produced two manifests:\n--- linux\n%s\n--- darwin\n%s", manifests[0], manifests[1])
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
 	}
 }

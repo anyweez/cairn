@@ -1,18 +1,18 @@
 package main
 
-// A module's spec is the whole module, not the part of it this host's build
-// selects: a file whose //go:build line or name ties it to another build is
-// "read in a build that includes it", so "a tree therefore produces the same
-// manifest on every host" (README, "The spec manifest"). A module whose every
-// file is behind such a constraint is the same promise at the whole-module
-// scale: this build has nothing to read, another build has all of it.
-//
 // The tag here is a plain custom one rather than another GOOS so the test does
 // not depend on the host: no host sets qa_specs by itself, and `go build -tags
 // qa_specs ./...` builds the module on every host.
+//
+// A module whose every file is behind such a constraint declares its rules,
+// tables and codecs in files no build this host makes selects. The manifest
+// states one spec for the module and records no build for a rule or a shape, so
+// the files are refused with the tag they carry -- not read as one build's spec
+// and not silently dropped as an empty manifest. A module with no Go file at all
+// keeps the load's own "no packages match" message, which is what tells the two
+// apart.
 
 import (
-	"slices"
 	"strings"
 	"testing"
 )
@@ -59,20 +59,20 @@ func Codecs() *codec.Codec[Event] {
 `,
 	})
 
-	m, err := Extract(dir, "./...")
-	if err != nil {
-		t.Fatalf("a valid module whose every file is behind the tag qa_specs was refused instead of read: %v", err)
+	_, err := Extract(dir, "./...")
+	if err == nil {
+		t.Fatalf("a module whose every file is behind the tag qa_specs recorded that build's spec as the module's")
 	}
-	if got, want := ruleIDs(m), []string{"Q1"}; !slices.Equal(got, want) {
-		t.Errorf("rules: got %v, want %v", got, want)
-	}
-	if got, want := codecNames(m), []string{"hostexcluded.tagged"}; !slices.Equal(got, want) {
-		t.Errorf("codecs: got %v, want %v", got, want)
+	for _, want := range []string{"events.go", "//go:build qa_specs", "TaggedRule", "hostexcluded.tagged"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not name %q: %v", want, err)
+		}
 	}
 
 	// A module with no Go files at all is the case the refusal exists for: the
-	// load read nothing, and there is no build that would read more. It must
-	// keep failing, so the fix cannot simply drop the empty-load refusal.
+	// load read nothing, and there is no file that would declare anything. It
+	// must keep failing with the load's own message, so the two cases stay
+	// apart.
 	_, err = Extract("testdata/nopackages", "./...")
 	if err == nil || !strings.Contains(err.Error(), "no packages match") {
 		t.Errorf("a module with no Go files must still be refused with go's message, got: %v", err)

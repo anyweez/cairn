@@ -385,46 +385,27 @@ is declared, whether or not a test uses it. It reads:
 - **Codecs:** `codec.Register` and `Upcast` calls outside test files, since
   only production code writes to the ledger.
 
-A file the build context leaves out — one whose `//go:build` line or name ties
-it to another platform, or one that needs a tag such as `tools` — is read in a
-build that includes it. A file that shares no build with the package beside it
-— a generator behind `//go:build ignore`, a tools file in a package of its own —
-is read with that package's files hidden, since the go command never builds the
-two together. A tree therefore produces the same manifest on every host, so the
-committed file is current everywhere and `-base` never reads a type that one
-platform stores and another does not as removed. A file no build includes is an
-error naming the file and its constraint. A module whose every file is behind a
-constraint this host's build does not select is read the same way, rather than
-refused as empty.
+A file a build constraint selects — one whose `//go:build` line or name ties it
+to some builds — may not declare or contribute to anything in the manifest: a
+rule, a table, a codec registration or upcaster, a type a stored shape reaches,
+a `MarshalJSON` or `MarshalText` on such a type, or a constant a rule's fields,
+a table's edges or a shape's array length names. Each of those is a different
+spec on the build that selects the file, and the manifest states one spec for
+the module and records no build for a rule, a table or a shape, so the tool
+refuses it with an error naming the file, its constraint and the item, and
+writes nothing. A constrained file that declares none of those is ordinary
+platform code and is not an error. A tree therefore produces the same manifest
+on every host, so the committed file is current everywhere and `-base` never
+reads a type that one platform stores and another does not as removed. A module
+whose every Go file is behind a constraint this host's build does not select
+declares nothing here; one with no Go file at all is an error carrying the load's
+own message.
 
-A stored type's *shape* is the module's too, not the host's. Every build that
-reads a type a stored shape resolves through renders that type — including a
-build that leaves out a file this host's build includes — and the tool compares
-the renderings. A type declared once per platform has one shape per build; so
-does a type declared once whose field's type has a `MarshalJSON`, or whose array
-length comes from a constant, declared only in one platform's file. The
-manifest records no build for a shape, so the tool refuses any difference with
-an error naming the type and the files the builds read, rather than committing
-whichever one this host resolved. A shape is the fields in the order they are
-declared: two builds that render the same fields in a different order are two
-shapes to the manifest and are refused, though `-base` still treats the order as
-insignificant because decoding does.
-
-A registration or an upcaster written in a constrained file carries that
-constraint into the manifest, so the manifest says which builds can decode the
-entries. A registration written once in each of several files that no build
-includes together — one per platform — is one entry whose `build` is the union
-of their constraints. Two calls one build does include together are a
-duplicate, as are calls that disagree about the version, type or shape under
-one name. Moving one from one platform's file to another's changes no name,
-version or shape, but it takes the code path away from a build that already
-stored entries, so `-base` reports it. Two tables declared under one name are
-refused rather than listed twice: a table records no build, so the manifest
-could not say which build declares which. A table declared once whose edge
-values come from constants a build constraint selects is refused the same way,
-naming the files the builds read differently; so is a rule whose ID, statement
-or enum comes from such a constant. Neither a rule nor a table records a build,
-so neither can state two of anything.
+A manifest written before this rule recorded the builds a registration and an
+upcaster selected; `-base` still reads those fields, so an older base is compared
+without error. The manifests this tool writes record neither, because a
+registration a build constraint selects is refused. Two tables declared under
+one name are refused rather than listed twice.
 
 Each of these must be stated with constants. A rule, table or registration
 the tool can't read exactly is an error, not a guess. So is a registration

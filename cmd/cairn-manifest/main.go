@@ -9,20 +9,17 @@
 // including tests. Codecs are codec.Register calls outside test files, since
 // only production code writes to the ledger.
 //
-// The manifest does not depend on the host's platform: a file a build
-// constraint excludes is read in a build that includes it, and a file no build
-// includes is an error naming the file and the constraint. A stored type whose
-// shape resolves through a type declared once per platform has two shapes and
-// no build to say which one is recorded, so it is an error naming the type and
-// the declarations. A file that shares
-// no build with the package beside it -- a generator behind //go:build ignore,
-// a tools file in a package of its own -- is read with that package hidden,
-// since the go command never builds the two together. A file that build reads
-// but that does not type-check under it is an error carrying the loader's
-// message naming the file, not a shape read from partial type information. The
-// search tries the builds that read most of a file's package first, and stops
-// after a bounded number of loads: when it stops early it reports that, rather
-// than the file being in no build.
+// The manifest does not depend on the host's platform: it states the module's
+// spec, and anything a build constraint could make differ is refused rather
+// than taken from the build the tool happens to run on. A file whose //go:build
+// line or name ties it to some builds that declares a rule, a table, a codec
+// registration or upcaster, a type a stored shape reaches, a marshaler on such
+// a type, or a constant a rule's fields, a table's edges or a shape's array
+// length names is an error naming the file, its constraint and the item. A
+// constrained file that declares none of those is ordinary platform code and is
+// not an error. A module whose every Go file is behind a constraint declares
+// nothing here; one with no Go file at all is an error carrying the load's own
+// message.
 //
 // With -base, the manifest is also compared with an earlier one, and the
 // command fails if a stored type changed in a way that breaks reading what is

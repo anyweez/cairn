@@ -31,13 +31,9 @@ func fields(t types.Type) []string {
 	return f
 }
 
-// typeKey names a declared type as the manifest compares it across builds: its
-// package path and the name it is declared under. Two declarations with the
-// same key are one type to the program and to the manifest, so a stored shape
-// can only resolve through one of them.
-//
-// It is a shape concept rather than a manifest one because the render is what
-// decides which declarations a stored type depends on.
+// typeKey names a declared type as the manifest sees it: its package path and
+// the name it is declared under. A stored shape resolves through one of these,
+// so a file a build constraint selects that declares one is refused.
 type typeKey struct{ pkg, name string }
 
 // shapeFields renders t's JSON shape and names every declared type the render
