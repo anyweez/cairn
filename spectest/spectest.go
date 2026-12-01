@@ -189,6 +189,22 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 	m.checkState(j, state)
 	m.checkSnapshot(j, state)
 
+	// D1 is judged at two spans. Within a step Decide is called twice on one
+	// state and message, which catches an input that moves between two calls.
+	// An input that moves only between messages — a clock read once per
+	// request, a counter the generator bumps, a cache the decider owns — agrees
+	// across that pair and differs a message later, so the previous step's
+	// state and message are decided once more at the start of each step. The
+	// two spans together leave no message boundary unsampled, so a decision
+	// that depends on anything outside its inputs is caught however slowly
+	// that input moves.
+	var (
+		priorState    S
+		priorMsg      M
+		priorDecision cairn.Decision[R, Ev, Ef]
+		havePrior     bool
+	)
+
 	var events []Ev
 	steps := rapid.IntRange(1, m.Steps).Draw(rt, "steps")
 	for step := 1; step <= steps; step++ {
@@ -204,6 +220,22 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 		// the machine.
 		msg := m.Messages(rt, clone(state))
 		trace = append(trace, fmt.Sprintf("%d. %s", step, describe(msg)))
+
+		// D1's wider span: the previous step's state and message, decided again
+		// after a message has passed. Each call gets its own copy of the
+		// message, as the pair below does, so a decider that normalises its
+		// input is judged on the value the ledger hands it and not on the one
+		// the earlier call left behind.
+		if havePrior {
+			again, againOK := guard(func() cairn.Decision[R, Ev, Ef] {
+				return m.Decider.Decide(clone(priorState), clone(priorMsg))
+			})
+			j(Total, spec.Check(againOK, "Decide panicked when called again with %+v: %v", priorMsg, again.panic))
+			if againOK {
+				j(Deterministic, spec.Check(codec.EqualRoundTripped(priorDecision, again.value),
+					"decided %+v, then %+v a message later", priorDecision, again.value))
+			}
+		}
 
 		before := fingerprint(state)
 		// Decide is handed the message the ledger hands it: the value decoded
@@ -230,6 +262,12 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 		if ok && secondOK {
 			j(Deterministic, spec.Check(codec.EqualRoundTripped(decision, second.value),
 				"decided %+v, then %+v", decision, second.value))
+		}
+		if ok {
+			// The decision is copied: the run goes on to hand it to the codecs and
+			// the laws, and a write through one of those would otherwise look like
+			// a decider whose answer moved between messages.
+			priorState, priorMsg, priorDecision, havePrior = clone(state), clone(on), clone(decision), true
 		}
 
 		j(RefusalInert, spec.Check(!decision.Refused() || (len(decision.Events) == 0 && len(decision.Effects) == 0),
