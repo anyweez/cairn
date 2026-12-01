@@ -636,6 +636,12 @@ func TestIncompatible(t *testing.T) {
 		{"nested fields reordered behind a parenthesised key", one("x(y: {a: string, b: int}"), one("x(y: {b: int, a: string}"), ""},
 		{"nested fields reordered behind a key holding a balanced brace", one("x{y}: {a: string, b: int}"), one("x{y}: {b: int, a: string}"), ""},
 		{"nested fields reordered behind a key holding an inner separator", one("x: y: {a: string, b: int}"), one("x: y: {b: int, a: string}"), ""},
+		// A nested name holds the same punctuation, and a bracket in one name
+		// may be closed by another.
+		{"nested fields reordered behind a nested unmatched key", one("o: {x: {a(: int, b: string}, y: bool}"), one("o: {y: bool, x: {b: string, a(: int}}"), ""},
+		{"nested fields reordered beside a key holding the matching bracket", one("o: {a(: int, b): string}"), one("o: {b): string, a(: int}"), ""},
+		{"nested fields reordered behind a nested inner separator", one("o: {x: y: {a: string, b: int}}"), one("o: {x: y: {b: int, a: string}}"), ""},
+		{"nested fields reordered around a key with both omission options", one("o: {a?empty,zero: string, b: int}"), one("o: {b: int, a?empty,zero: string}"), ""},
 
 		// A real change below the top level is still a wire change.
 		{"nested field renamed", one("o: {a: string, b: int}"), one("o: {a: string, c: int}"), "changed shape without a version bump"},
@@ -656,6 +662,7 @@ func TestIncompatible(t *testing.T) {
 		{"nested field added behind a braced key", one("x{y: {a: string}"), one("x{y: {a: string, b: int}"), "changed shape without a version bump"},
 		{"nested omitempty added behind a braced key", one("x{y: {a: string}"), one("x{y: {a?: string}"), "changed shape without a version bump"},
 		{"nested reorder hides a rename behind a braced key", one("x{y: {a: string, b: int}"), one("x{y: {b: int, c: string}"), "changed shape without a version bump"},
+		{"nested field renamed behind a nested unmatched key", one("o: {x: {a(: int, b: string}, y: bool}"), one("o: {x: {a(: int, c: string}, y: bool}"), "changed shape without a version bump"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := strings.Join(Incompatible(&Manifest{Codecs: tc.old}, &Manifest{Codecs: tc.now}), "\n")
