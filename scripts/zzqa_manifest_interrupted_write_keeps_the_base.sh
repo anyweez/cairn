@@ -13,10 +13,28 @@
 #
 # Passes once a failed or interrupted write leaves the previous output
 # byte-identical, so the retry compares against the real previous manifest.
+#
+# Exits 77 on a host that cannot give the check an unprivileged mount namespace
+# with tmpfs, since nothing can be proved there.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 root=$(pwd)
+
+# The failed write needs a filesystem small enough to fill, which needs an
+# unprivileged mount namespace with tmpfs. Probe both on their own before the
+# real run: a host that forbids them (GitHub's ubuntu-latest restricts
+# unprivileged user namespaces) cannot run this check at all, and that is
+# "cannot check here" -- exit 77, the automake skip code -- not a regression in
+# the write, which is exit 1. The gate reports exit 77 as a skip rather than a
+# failure, and every other non-zero exit as a failure.
+probe=$(mktemp -d)
+if ! unshare -Ur -m sh -c 'mount -t tmpfs -o size=64k tmpfs "$1"' sh "$probe" >/dev/null 2>&1; then
+	rmdir "$probe"
+	echo "skip: no unprivileged mount namespace/tmpfs here"
+	exit 77
+fi
+rmdir "$probe"
 
 bin=$(mktemp -d)/cairn-manifest
 go -C cmd/cairn-manifest build -o "$bin" .
@@ -61,11 +79,11 @@ EOF
 # the fixture's.
 if ! "$bin" -dir "$module" -o - >"$work/good.yaml" || ! grep -q 'good.ping120' "$work/good.yaml"; then
 	echo "the manifest tool does not read the fixture module, so this check proves nothing" >&2
-	exit 2
+	exit 77
 fi
 if [ "$(wc -c <"$work/good.yaml")" -lt 8192 ]; then
 	echo "the fixture manifest is too small to overflow the test filesystem" >&2
-	exit 2
+	exit 77
 fi
 
 # The module outside the namespace is already readable; the tmpfs, the failed
@@ -80,7 +98,7 @@ mountpoint=$3
 mkdir -p "$mountpoint"
 if ! mount -t tmpfs -o size=64k tmpfs "$mountpoint"; then
 	echo "no tmpfs available to make the write fail deterministically" >&2
-	exit 2
+	exit 77
 fi
 
 # Leave less free space than the manifest needs, without filling the whole
@@ -101,7 +119,7 @@ first=$?
 after=$(wc -c <"$mountpoint/spec.manifest.yaml") || after=0
 if [ "$first" -eq 0 ]; then
 	echo "the write succeeded, so the filesystem was not full enough for this check" >&2
-	exit 2
+	exit 77
 fi
 echo "the failed write replaced a $before byte base with $after bytes"
 

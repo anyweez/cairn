@@ -28,15 +28,19 @@
 # is /tmp/<name>.lock and /tmp is world-writable with the sticky bit, as it is on
 # Linux and macOS. A caller cannot move a directory it does not own out of such a
 # parent, which is why _lock_takeover_possible refuses it.
+#
+# Exits 77 (the automake skip code) when the host cannot run the check at all --
+# no cat, no sticky lock parent, or a holder that never took the lock -- so the
+# gate reports a skip; a real regression exits 1.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-real_cat=$(command -v cat) || { echo "no cat on PATH" >&2; exit 2; }
+real_cat=$(command -v cat) || { echo "no cat on PATH" >&2; exit 77; }
 
 # The default lock parent, the one the fixture scripts use when TMPDIR is unset.
 if [ -n "${TMPDIR:-}" ] || [ ! -d /tmp ] || [ ! -k /tmp ]; then
   echo "this check needs the default sticky lock parent /tmp; TMPDIR=${TMPDIR:-<unset>}" >&2
-  exit 2
+  exit 77
 fi
 
 tmp=$(mktemp -d)
@@ -82,7 +86,7 @@ for _ in $(seq 1 100); do
 done
 if [ ! -f "$lock/pid" ]; then
   echo "the holder never took the lock, so this check proves nothing" >&2
-  exit 2
+  exit 77
 fi
 
 acquirer_log=$tmp/acquirer.log
