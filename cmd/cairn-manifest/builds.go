@@ -42,7 +42,7 @@ import (
 // is not refused.
 func (x *extractor) refuseConstrainedSpec(dir string, patterns []string) {
 	for _, path := range x.specFiles(dir, patterns) {
-		if fileBuild(path) == "" || strings.HasSuffix(path, "_test.go") {
+		if fileBuild(path) == "" {
 			continue
 		}
 		constraint := buildConstraint(path)
@@ -51,7 +51,7 @@ func (x *extractor) refuseConstrainedSpec(dir string, patterns []string) {
 			x.errs = append(x.errs, fmt.Sprintf("%s: %s: cannot be read, so whether it declares a rule, table or stored shape cannot be told: %v", x.rel(path), constraint, err))
 			continue
 		}
-		items := x.constrainedItems(f, x.packagePathOf(filepath.Dir(path)))
+		items := x.constrainedItems(f, x.packagePathOf(filepath.Dir(path)), strings.HasSuffix(path, "_test.go"))
 		slices.Sort(items)
 		for _, item := range slices.Compact(items) {
 			x.errs = append(x.errs, fmt.Sprintf("%s: %s: %s", x.rel(path), constraint, item))
@@ -106,9 +106,12 @@ func (x *extractor) packagePathOf(dir string) string {
 }
 
 // constrainedItems returns what f declares that the manifest records, named as
-// the error that refuses it should name it.
-func (x *extractor) constrainedItems(f *ast.File, pkg string) []string {
+// the error that refuses it should name it. A test file is scanned for rules and
+// tables only: the manifest records those from tests too, while a test's types,
+// codecs and methods are not the module's spec.
+func (x *extractor) constrainedItems(f *ast.File, pkg string, test bool) []string {
 	local := localImports(f)
+	aliases := localAliases(f, local)
 	var items []string
 	for _, decl := range f.Decls {
 		switch d := decl.(type) {
@@ -117,15 +120,20 @@ func (x *extractor) constrainedItems(f *ast.File, pkg string) []string {
 			case token.CONST:
 				items = append(items, x.constItems(d, pkg)...)
 			case token.VAR:
-				items = append(items, x.varItems(d, local, pkg)...)
+				items = append(items, x.varItems(d, local, aliases, pkg)...)
 			case token.TYPE:
-				items = append(items, x.typeItems(d, pkg)...)
+				if !test {
+					items = append(items, x.typeItems(d, pkg)...)
+				}
 			}
 		case *ast.FuncDecl:
-			if item := x.methodItem(d, pkg); item != "" {
+			if item := x.methodItem(d, pkg); item != "" && !test {
 				items = append(items, item)
 			}
 		}
+	}
+	if test {
+		return items
 	}
 	return append(items, callItems(f, local)...)
 }
@@ -148,7 +156,7 @@ func (x *extractor) constItems(d *ast.GenDecl, pkg string) []string {
 }
 
 // varItems names the rules and tables d declares.
-func (x *extractor) varItems(d *ast.GenDecl, local map[string]string, pkg string) []string {
+func (x *extractor) varItems(d *ast.GenDecl, local, aliases map[string]string, pkg string) []string {
 	var items []string
 	for _, spec := range d.Specs {
 		vs, ok := spec.(*ast.ValueSpec)
@@ -160,10 +168,14 @@ func (x *extractor) varItems(d *ast.GenDecl, local map[string]string, pkg string
 			if i < len(vs.Values) {
 				value = vs.Values[i]
 			}
-			switch {
-			case namedExpr(vs.Type, local, specPath, "Rule") || ruleValueOf(value, local):
+			kind := specKind(vs.Type, local, aliases)
+			if kind == "" {
+				kind = valueKind(value, local, aliases)
+			}
+			switch kind {
+			case "rule":
 				items = append(items, "declares rule "+ident.Name)
-			case namedExpr(vs.Type, local, fsmPath, "Table") || tableValueOf(value, local):
+			case "table":
 				items = append(items, "declares table "+pkg+"."+ident.Name)
 			}
 		}
@@ -270,18 +282,64 @@ func namedExpr(e ast.Expr, local map[string]string, pkg, name string) bool {
 	return selectorFrom(e, local, pkg, name) || dotCall(e, local, pkg, name)
 }
 
-// ruleValueOf reports whether e builds a rule the extractor records: a
-// spec.Rule literal, which is the only form it reads.
-func ruleValueOf(e ast.Expr, local map[string]string) bool {
-	lit, ok := e.(*ast.CompositeLit)
-	return ok && namedExpr(lit.Type, local, specPath, "Rule")
+// valueKind names what a package-level var's value declares: "rule" for a
+// spec.Rule literal, "table" for a direct fsm.New call.
+func valueKind(e ast.Expr, local, aliases map[string]string) string {
+	switch v := e.(type) {
+	case *ast.CompositeLit:
+		return specKind(v.Type, local, aliases)
+	case *ast.CallExpr:
+		if namedExpr(v.Fun, local, fsmPath, "New") {
+			return "table"
+		}
+	}
+	return ""
 }
 
-// tableValueOf reports whether e builds a table the extractor records: a direct
-// fsm.New call.
-func tableValueOf(e ast.Expr, local map[string]string) bool {
-	call, ok := e.(*ast.CallExpr)
-	return ok && namedExpr(call.Fun, local, fsmPath, "New")
+// specKind names the spec declaration a type expression denotes: "rule" and
+// "table" for spec.Rule and fsm.Table, written directly or through an alias the
+// file declares.
+func specKind(e ast.Expr, local, aliases map[string]string) string {
+	switch {
+	case namedExpr(e, local, specPath, "Rule"):
+		return "rule"
+	case namedExpr(e, local, fsmPath, "Table"):
+		return "table"
+	}
+	return aliasesOf(e, aliases)
+}
+
+// aliasesOf names what e denotes when it is one of the file's aliases of
+// spec.Rule or fsm.Table.
+func aliasesOf(e ast.Expr, aliases map[string]string) string {
+	if id, ok := e.(*ast.Ident); ok {
+		return aliases[id.Name]
+	}
+	return ""
+}
+
+// localAliases names the file's aliases of spec.Rule and fsm.Table. An alias
+// keeps the type it denotes -- types.Unalias sees spec.Rule -- so a rule or a
+// table written through one is recorded by the extractor and must be refused
+// here like the direct form.
+func localAliases(f *ast.File, local map[string]string) map[string]string {
+	aliases := map[string]string{}
+	for _, decl := range f.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok || ts.Assign == token.NoPos {
+				continue
+			}
+			if kind := specKind(ts.Type, local, nil); kind != "" {
+				aliases[ts.Name.Name] = kind
+			}
+		}
+	}
+	return aliases
 }
 
 // upcastCall reports whether e registers an upcaster: a call to a method named

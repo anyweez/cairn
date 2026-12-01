@@ -391,6 +391,73 @@ func pathSeparator() string { return "_" }
 	}
 }
 
+// A rule is recorded from a test file too -- a machine's rules usually live
+// with its spec test -- so a rule in a constrained test file is one build's spec
+// like any other, and so is a rule written through an alias of spec.Rule. Both
+// are refused, naming the file, its constraint and the declaration.
+func TestARuleInAConstrainedTestFileOrAliasIsRefused(t *testing.T) {
+	dir := writeModule(t, `module example.com/testrule
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"events.go": `package testrule
+
+import "github.com/anyweez/cairn/spec"
+
+var CommonRule = spec.Rule{ID: "C1", Kind: spec.Can, Status: spec.Proposed, Statement: "Every build has this one."}
+`,
+		"rules_linux_test.go": `//go:build linux
+
+package testrule
+
+import (
+	"testing"
+
+	"github.com/anyweez/cairn/spec"
+)
+
+var LinuxTestRule = spec.Rule{ID: "T1", Kind: spec.Can, Status: spec.Proposed, Statement: "Only a Linux test declares this."}
+
+func TestNothing(t *testing.T) { _ = LinuxTestRule }
+`,
+		"alias_other_test.go": `//go:build !linux
+
+package testrule
+
+import "github.com/anyweez/cairn/spec"
+
+type Alias = spec.Rule
+
+var AliasRule = Alias{ID: "T2", Kind: spec.Can, Status: spec.Proposed, Statement: "Written through an alias of spec.Rule."}
+`,
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: a rule in a constrained test file was recorded as the module's spec", goos)
+		}
+		for _, want := range []string{
+			"rules_linux_test.go: //go:build linux", "declares rule LinuxTestRule",
+			"alias_other_test.go: //go:build !linux", "declares rule AliasRule",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+}
+
 // A codec is a duplicate only when one build selects both its files. The
 // recorded constraints are go build constraints, so two files can be exclusive
 // without naming opposite tags: linux and windows never meet, while linux and
