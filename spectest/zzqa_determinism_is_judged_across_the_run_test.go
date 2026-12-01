@@ -1,21 +1,24 @@
 package spectest_test
 
 // D1 is "The same state and message produce two different decisions." The
-// checker judges it by calling Decide twice, one after the other, with the same
-// state and message, and comparing the two results. A decision that is stable
-// across those two adjacent calls passes however it was produced, so a decider
+// checker judged it by calling Decide twice, one after the other, with the same
+// state and message, and comparing the two results. A decision that was stable
+// across those two adjacent calls passed however it was produced, so a decider
 // that stamps a clock into what it emits — the case the rule exists for, and
 // the one README.md warns about ("Never let Decide or Evolve see time,
-// randomness, I/O") — passes the check, because a clock does not move between
-// two calls a few microseconds apart.
+// randomness, I/O") — passed the check, because a clock does not move between
+// two calls a few microseconds apart. The checker now also decides each step's
+// state and message once more a message later, so the run below is compared
+// with itself and fails.
 //
 // The machine below is that decider, made deterministic so the check is
-// reproducible: the clock ticks once per message, between the two calls of one
-// step and never inside a step, exactly as a second-resolution clock does
-// between two requests. Its state does not fold the stamp (an event that is
-// recorded for an entry view but changes nothing), so the run decides the same
-// state and the same message forty times over and gets forty different events —
-// a decision that depends on something outside its inputs, judged as a pass.
+// reproducible: the clock ticks once per message, between the calls of one
+// step and never inside a step — a clock coarser than the gap between two
+// calls. Its state does not fold the stamp (an event that is recorded for an
+// entry view but changes nothing), so the run decides the same state and the
+// same message forty times over and gets forty different events — a decision
+// that depends on something outside its inputs, which the adjacent pair alone
+// judged as a pass.
 
 import (
 	"strings"

@@ -194,10 +194,14 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 	// An input that moves only between messages — a clock read once per
 	// request, a counter the generator bumps, a cache the decider owns — agrees
 	// across that pair and differs a message later, so the previous step's
-	// state and message are decided once more at the start of each step. The
-	// two spans together leave no message boundary unsampled, so a decision
-	// that depends on anything outside its inputs is caught however slowly
-	// that input moves.
+	// state and message are decided once more at the start of each step. Every
+	// step's pair is thus decided at two instants, and the spans they cover run
+	// from the first message to the last, so an input that moves at least once
+	// while the run runs is compared and fails. An input that moves more slowly
+	// than the whole run — a wall clock ticking once a second across a check
+	// that takes microseconds — is beyond a fast check however often it samples
+	// the run, and shows up as an Emitted divergence in Verify against stored
+	// history instead.
 	var (
 		priorState    S
 		priorMsg      M
