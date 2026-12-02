@@ -153,6 +153,7 @@ func (x *extractor) readInBuild(dir, path string) {
 		return
 	}
 	defer cleanup()
+	cgo := importsCgo(path)
 	tried := 0
 	var loadErrs []string
 	for _, ctx := range contexts(path) {
@@ -163,6 +164,11 @@ func (x *extractor) readInBuild(dir, path string) {
 		// A sibling needing the same build has already read this package, or
 		// already failed to; either way that load's errors are this file's.
 		key := ctx.key() + " " + pkgDir
+		if cgo {
+			// A cgo file is read in a build with cgo on, which is not the build
+			// a sibling that does not import "C" is read in.
+			key += " cgo"
+		}
 		if len(hide) > 0 {
 			// Another package's files are hidden from this load, so it stands
 			// apart from the one the directory's own files share.
@@ -173,7 +179,7 @@ func (x *extractor) readInBuild(dir, path string) {
 			continue
 		}
 		tried++
-		errs := x.loadBuild(dir, ctx, pattern, overlay)
+		errs := x.loadBuild(dir, ctx, pattern, overlay, cgo)
 		x.loaded[key] = errs
 		loadErrs = append(loadErrs, errs...)
 		if x.seen[path] {
@@ -218,12 +224,18 @@ func searchFailure(name, constraint string, tried int, stopped bool, loadErrs []
 // against the file that made it try: a build the tool cannot read leaves that
 // file unread, and reporting the loader's message says why. overlay, when set,
 // is a go list flag that removes the files the directory cannot build with.
-func (x *extractor) loadBuild(dir string, ctx buildContext, pattern, overlay string) []string {
+// cgo reads a file that imports "C", which no build reads with cgo off: the
+// file needs that build however the host's environment is set, so the load has
+// it on rather than inheriting the setting and silently reading nothing.
+func (x *extractor) loadBuild(dir string, ctx buildContext, pattern, overlay string, cgo bool) []string {
 	cfg := &packages.Config{
 		Mode:  packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo,
 		Dir:   dir,
 		Tests: true,
 		Env:   append(os.Environ(), "GOOS="+ctx.goos, "GOARCH="+ctx.goarch),
+	}
+	if cgo {
+		cfg.Env = append(cfg.Env, "CGO_ENABLED=1")
 	}
 	if len(ctx.tags) > 0 {
 		cfg.BuildFlags = []string{"-tags=" + strings.Join(ctx.tags, ",")}
@@ -288,6 +300,22 @@ func packageClause(path string) (string, error) {
 		return "", err
 	}
 	return f.Name.Name, nil
+}
+
+// importsCgo reports whether path imports the pseudo-package "C", which only
+// a cgo-enabled build reads. The import is Go syntax, so reading it needs no
+// type information -- the very information a cgo build is required to produce.
+func importsCgo(path string) bool {
+	f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
+	if err != nil {
+		return false
+	}
+	for _, imp := range f.Imports {
+		if imp.Path != nil && imp.Path.Value == `"C"` {
+			return true
+		}
+	}
+	return false
 }
 
 // hideOverlay writes a go list overlay that removes hide from its directory's
