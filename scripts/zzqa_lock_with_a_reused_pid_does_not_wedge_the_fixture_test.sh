@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A fixture run killed between taking the lock and releasing it leaves the lock
-# directory behind with its PID in it, and scripts/lib-lock.sh takes that lock
-# over when `kill -0` says the PID is gone. But a PID is only unique while the
+# symlink behind with its PID as the target, and scripts/lib-lock.sh takes that
+# lock over when `kill -0` says the PID is gone. But a PID is only unique while the
 # process lives: after the holder dies the number is handed out again, and if
 # the lock's recorded PID now belongs to an unrelated live process, every later
 # fixture run waits on it forever. Nothing ages a lock that records a PID, so
@@ -32,11 +32,10 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 sleep 300 &
 unrelated=$!
 
-mkdir "$lock"
-printf '%s\n' "$unrelated" >"$lock/pid"
+ln -s "$unrelated" "$lock"
 # The lock was taken long ago, by a caller that is gone: only the reused PID
-# says otherwise.
-printf '0\n' >"$lock/at"
+# says otherwise. The link's modification time is when the lock was taken.
+touch -h -t 197001010000.00 "$lock"
 
 TMPDIR=$tmp bash -c ". '$here/lib-lock.sh'; lock_acquire $name; printf 'acquired\n'" \
   >"$tmp/out" 2>&1 &
