@@ -50,18 +50,21 @@ type Codec struct {
 	Version int    `yaml:"version"`
 	Type    string `yaml:"type"`
 	// Build is the constraint the builds that register this codec share, when
-	// it is not registered in every build: "linux", "windows && amd64". It
-	// comes from the files the registration is written in, unioned when no
-	// build selects two of them, so a tree records the same membership on
-	// every host. Empty means every build. A build that does not register the
-	// codec cannot decode the entries it stored, so -base fails when this
-	// narrows.
+	// it is not registered in every build: "linux", "windows && amd64". Empty
+	// means every build. A build that does not register the codec cannot
+	// decode the entries it stored, so -base fails when this narrows.
+	//
+	// This tool writes it empty: a registration a build constraint selects is
+	// refused, so every codec it records is registered in every build. -base
+	// still reads it, because a manifest written before that refusal recorded
+	// it.
 	Build string `yaml:"build,omitempty"`
 	// Upcasts lists the versions that have an upcaster to the next one.
 	Upcasts []int `yaml:"upcasts,omitempty"`
 	// UpcastBuilds records, for an upcaster registered in only some builds,
 	// the version it upcasts from and that build. An upcaster this does not
-	// list is registered in every build.
+	// list is registered in every build. Like Build, this tool writes it empty
+	// and -base still reads one an older manifest wrote.
 	UpcastBuilds []UpcastBuild `yaml:"upcast_builds,omitempty"`
 	// Fields is the JSON shape of the type: one "name: shape" per field, with
 	// the field's omission options after the name: "?" for omitempty, "?zero"
@@ -184,13 +187,6 @@ func Extract(dir string, patterns ...string) (*Manifest, error) {
 		if walkErr != nil || len(files) == 0 {
 			return nil, err
 		}
-	}
-
-	// A codec registered once in each of several files no build includes
-	// together is one registration, and its membership is the union of those
-	// files' builds.
-	for key, sites := range x.codecAt {
-		x.codecs[key].Build = mergeBuilds(sites)
 	}
 
 	m := &Manifest{Rules: x.rules, Tables: x.tables, Codecs: []Codec{}}
@@ -316,9 +312,6 @@ type upcast struct {
 	sum, name string
 	from      int
 	pos       string
-	// build is the constraint selecting the builds that register the upcaster,
-	// derived from the file the call is written in. Empty means every build.
-	build string
 }
 
 // noPackagesError is a load that matched no package: what a module with no Go
@@ -841,11 +834,10 @@ func (x *extractor) codecCall(p *packages.Package, call *ast.CallExpr, build str
 		}
 		n, _ := constant.Int64Val(from)
 		x.upcasts = append(x.upcasts, upcast{
-			sum:   typeString(sum),
-			name:  constant.StringVal(name),
-			from:  int(n),
-			pos:   x.position(p.Fset, call.Pos()),
-			build: build,
+			sum:  typeString(sum),
+			name: constant.StringVal(name),
+			from: int(n),
+			pos:  x.position(p.Fset, call.Pos()),
 		})
 	case unattributedUpcast(info, call):
 		x.errorf(p.Fset, call.Pos(), "Upcast: %s declares its own Upcast, so the codec it registers on cannot be read; call Upcast on the codec itself", types.TypeString(info.Selections[call.Fun.(*ast.SelectorExpr)].Recv(), nil))
@@ -880,30 +872,12 @@ func codecDisagreement(prev, c *Codec) string {
 	return ""
 }
 
-// mergeBuilds returns the constraint selecting the builds any of sites selects.
-// The builds are sorted first so the same tree records the same union on every
-// host.
-func mergeBuilds(sites []codecSite) string {
-	builds := make([]string, len(sites))
-	for i, s := range sites {
-		builds[i] = s.build
-	}
-	slices.Sort(builds)
-	builds = slices.Compact(builds)
-	if len(builds) == 0 || builds[0] == "" {
-		return ""
-	}
-	union := builds[0]
-	for _, b := range builds[1:] {
-		union = orBuilds(union, b)
-	}
-	return union
-}
-
+// upcastsToCodecs attaches each upcaster to the codec it is registered on. An
+// upcaster in a file a build constraint selects is refused with that file, so
+// one that reaches here is registered in every build: the extractor records no
+// per-build membership, and UpcastBuilds is filled only from a -base manifest
+// an older version wrote it into.
 func (x *extractor) upcastsToCodecs() {
-	// A version can be upcast from more than one file -- one per build that
-	// registers it -- so its membership is the union of those files' builds.
-	builds := map[string]map[int]string{}
 	for _, u := range x.upcasts {
 		c, ok := x.codecs[Codec{Sum: u.sum, Name: u.name}.key()]
 		if !ok {
@@ -911,27 +885,6 @@ func (x *extractor) upcastsToCodecs() {
 			continue
 		}
 		c.Upcasts = append(c.Upcasts, u.from)
-		byVersion := builds[c.key()]
-		if byVersion == nil {
-			byVersion = map[int]string{}
-			builds[c.key()] = byVersion
-		}
-		// A missing entry is not "every build": only a recorded empty
-		// constraint is. Combine only with another call's membership.
-		if prev, ok := byVersion[u.from]; ok {
-			byVersion[u.from] = orBuilds(prev, u.build)
-		} else {
-			byVersion[u.from] = u.build
-		}
-	}
-	for key, byVersion := range builds {
-		c := x.codecs[key]
-		for from, build := range byVersion {
-			if build == "" { // every build registers it, so there is nothing to record
-				continue
-			}
-			c.UpcastBuilds = append(c.UpcastBuilds, UpcastBuild{Version: from, Build: build})
-		}
 	}
 }
 

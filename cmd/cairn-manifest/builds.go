@@ -528,25 +528,6 @@ func parseBuild(s string) (constraint.Expr, error) {
 	return constraint.Parse("//go:build " + s)
 }
 
-// orBuilds combines two build constraints for one registration or upcaster
-// version: it is registered in the builds either one selects. An empty
-// constraint selects every build, so it absorbs the other.
-func orBuilds(a, b string) string {
-	if a == "" || b == "" {
-		return ""
-	}
-	if a == b {
-		return a
-	}
-	ax, errA := parseBuild(a)
-	bx, errB := parseBuild(b)
-	if errA != nil || errB != nil {
-		// Both come from fileBuild, which only returns constraints it parsed.
-		return a
-	}
-	return (&constraint.OrExpr{X: ax, Y: bx}).String()
-}
-
 // buildHeader returns the //go:build line in path's header as go/build reads
 // it, or, when it has none, the legacy // +build lines it ANDs there, in order.
 //
