@@ -126,7 +126,7 @@ type failsKey struct{}
 // machine is handed the T and not the recorder. A type assertion on the TB a
 // check is handed misses it; the context does not.
 func (r *recorder) Context() context.Context {
-	return context.WithValue(context.Background(), failsKey{}, r)
+	return context.WithValue(r.TB.Context(), failsKey{}, r)
 }
 
 // failsRecorder returns the recorder the check t runs under, or nil for an
