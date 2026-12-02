@@ -122,6 +122,12 @@ func (s *Service) forget(refs ...Ref) {
 	s.Content.discard(refs...)
 }
 
+// replayTimeout bounds the question send asks after a lost COMMIT response.
+// The caller has already been told its outcome is unknown, so this is not work
+// it is waiting for, and asking must not hold its goroutine open on a
+// connection that may be gone.
+const replayTimeout = 5 * time.Second
+
 // send records msg and stamps every row it stored with the seq of the entry
 // that recorded it. That order, not the order the rows were stored in, is what
 // makes a row the one a decision's current state names; see Content.recorded.
@@ -147,12 +153,25 @@ func (s *Service) send(ctx context.Context, id string, msg Msg, refs ...Ref) err
 		}
 		return err
 	}
-	// The connection that carried the commit may still be gone, so asking
-	// again is best effort: a row left unstamped is kept and ordered by when
-	// it was stored, which is what every version of this path did before.
-	if settled, _ := s.Register.Handle(ctx, id, msg, ledger.IdempotencyKey(key)); settled.Entry.Seq > 0 {
-		s.stamp(settled.Entry.Seq, refs...)
+	// The caller may have given up, which is one way the outcome became
+	// unknown, so the question runs detached from its cancellation. The
+	// connection that carried the commit may also still be gone; either way the
+	// answer is best effort, and a row left unstamped is kept and ordered by
+	// when it was stored.
+	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), replayTimeout)
+	defer cancel()
+	settled, _ := s.Register.Handle(settle, id, msg, ledger.IdempotencyKey(key))
+	if settled.Entry.Seq == 0 {
+		return err
 	}
+	if settled.Refusal != nil {
+		// The message is refused in the ledger, an outcome the request's own
+		// attempt never reported. Nothing will read text a refusal names, which
+		// is why a refusal Handle returned leaves none behind either.
+		s.forget(refs...)
+		return err
+	}
+	s.stamp(settled.Entry.Seq, refs...)
 	return err
 }
 
