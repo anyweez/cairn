@@ -401,11 +401,7 @@ whose every Go file is behind a constraint this host's build does not select
 declares nothing here; one with no Go file at all is an error carrying the load's
 own message.
 
-A manifest written before this rule recorded the builds a registration and an
-upcaster selected; `-base` still reads those fields, so an older base is compared
-without error. The manifests this tool writes record neither, because a
-registration a build constraint selects is refused. Two tables declared under
-one name are refused rather than listed twice.
+Two tables declared under one name are refused rather than listed twice.
 
 Each of these must be stated with constants. A rule, table or registration
 the tool can't read exactly is an error, not a guess. So is a registration
@@ -427,9 +423,8 @@ would fail to decode.
 
 CI fails when the manifest is stale. On a pull request it also compares the
 codecs with the base branch's manifest and fails if a stored type was
-removed, went back a version, changed shape without a version bump, was bumped
-without an upcaster from each earlier version, or stopped being registered or
-upcast in a build that already stored its entries. Any of these would leave
+removed, went back a version, changed shape without a version bump, or was
+bumped without an upcaster from each earlier version. Any of these would leave
 entries already in the ledger unreadable.
 
 ## Performance

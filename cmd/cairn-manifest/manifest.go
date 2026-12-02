@@ -49,23 +49,8 @@ type Codec struct {
 	Name    string `yaml:"name"`
 	Version int    `yaml:"version"`
 	Type    string `yaml:"type"`
-	// Build is the constraint the builds that register this codec share, when
-	// it is not registered in every build: "linux", "windows && amd64". Empty
-	// means every build. A build that does not register the codec cannot
-	// decode the entries it stored, so -base fails when this narrows.
-	//
-	// This tool writes it empty: a registration a build constraint selects is
-	// refused, so every codec it records is registered in every build. -base
-	// still reads it, because a manifest written before that refusal recorded
-	// it.
-	Build string `yaml:"build,omitempty"`
 	// Upcasts lists the versions that have an upcaster to the next one.
 	Upcasts []int `yaml:"upcasts,omitempty"`
-	// UpcastBuilds records, for an upcaster registered in only some builds,
-	// the version it upcasts from and that build. An upcaster this does not
-	// list is registered in every build. Like Build, this tool writes it empty
-	// and -base still reads one an older manifest wrote.
-	UpcastBuilds []UpcastBuild `yaml:"upcast_builds,omitempty"`
 	// Fields is the JSON shape of the type: one "name: shape" per field, with
 	// the field's omission options after the name: "?" for omitempty, "?zero"
 	// for omitzero, and "?empty,zero" for both, since the three rules omit
@@ -76,29 +61,7 @@ type Codec struct {
 	Fields []string `yaml:"fields"`
 }
 
-// UpcastBuild is one upcaster's build membership: the version it upcasts from,
-// and the constraint selecting the builds that register it.
-type UpcastBuild struct {
-	Version int    `yaml:"version"`
-	Build   string `yaml:"build"`
-}
-
 func (c Codec) key() string { return c.Sum + " " + c.Name }
-
-// upcastBuild returns the constraint the builds that register the upcaster
-// from version share, and whether the codec has one at all. An upcaster that is
-// not listed in UpcastBuilds is registered in every build.
-func (c Codec) upcastBuild(from int) (string, bool) {
-	if !slices.Contains(c.Upcasts, from) {
-		return "", false
-	}
-	for _, u := range c.UpcastBuilds {
-		if u.Version == from {
-			return u.Build, true
-		}
-	}
-	return "", true
-}
 
 // Table is one fsm table declared as a package-level variable.
 type Table struct {
@@ -150,7 +113,7 @@ func Extract(dir string, patterns ...string) (*Manifest, error) {
 	x := &extractor{
 		dir: dir, seen: map[string]bool{}, dirPkg: map[string]string{},
 		ruleAt: map[string]string{}, tableAt: map[string]string{},
-		codecs: map[string]*Codec{}, codecAt: map[string][]codecSite{},
+		codecs: map[string]*Codec{}, codecAt: map[string]string{},
 		shapeRef: map[typeKey]map[string]bool{}, constUses: map[constKey]map[string]bool{},
 		typeConsts: map[typeKey][]constKey{},
 	}
@@ -193,9 +156,6 @@ func Extract(dir string, patterns ...string) (*Manifest, error) {
 	for _, c := range x.codecs {
 		slices.Sort(c.Upcasts)
 		c.Upcasts = slices.Compact(c.Upcasts) // a version upcast twice is replaced, not chained
-		slices.SortFunc(c.UpcastBuilds, func(a, b UpcastBuild) int {
-			return cmp.Or(cmp.Compare(a.Version, b.Version), cmp.Compare(a.Build, b.Build))
-		})
 		m.Codecs = append(m.Codecs, *c)
 	}
 	if m.Rules == nil {
@@ -327,14 +287,6 @@ func (e noPackagesError) Error() string { return e.msg }
 // one key with one declaration in each build.
 type constKey struct{ pkg, name string }
 
-// codecSite is one codec.Register call: the build its file selects and where
-// it is written. A second call under the same sum and name is a duplicate only
-// if a build selects both, so the extractor keeps every call's membership.
-type codecSite struct {
-	build string
-	pos   string
-}
-
 // extract adds the declarations in pkgs to x. A package's files appear again in
 // its test variant, so each file is read once, and the files its build context
 // left out are remembered for the constrained-file refusal.
@@ -414,7 +366,7 @@ type extractor struct {
 	tables  []Table
 	tableAt map[string]string
 	codecs  map[string]*Codec
-	codecAt map[string][]codecSite
+	codecAt map[string]string
 	upcasts []upcast
 	// shapeRef names the declared types each stored type's shape resolves
 	// through, and typeConsts the constants each type declaration names as an
@@ -785,27 +737,17 @@ func (x *extractor) codecCall(p *packages.Package, call *ast.CallExpr, build str
 			Name:    constant.StringVal(name),
 			Version: int(n),
 			Type:    typeString(v),
-			Build:   build,
 			Fields:  shape,
 		}
-		at := x.position(p.Fset, call.Pos())
 		key := c.key()
-		sites := x.codecAt[key]
-		for _, prev := range sites {
-			if buildsOverlap(prev.build, c.Build) {
-				x.errorf(p.Fset, call.Pos(), "%s is also registered at %s", c.Name, prev.pos)
-				return
-			}
-		}
-		if prev, ok := x.codecs[key]; ok {
-			if why := codecDisagreement(prev, c); why != "" {
-				x.errorf(p.Fset, call.Pos(), "%s is registered at %s, but the two calls disagree: %s", c.Name, sites[0].pos, why)
-				return
-			}
-			x.codecAt[key] = append(sites, codecSite{build: c.Build, pos: at})
+		// A registration a build constraint selects is refused with its file,
+		// so a registration that reaches here is in every build and a second
+		// call under the same sum and name can only be a duplicate.
+		if prev, ok := x.codecAt[key]; ok {
+			x.errorf(p.Fset, call.Pos(), "%s is also registered at %s", c.Name, prev)
 			return
 		}
-		x.codecAt[key] = []codecSite{{build: c.Build, pos: at}}
+		x.codecAt[key] = x.position(p.Fset, call.Pos())
 		x.codecs[key] = c
 	case isMethod(info, call, codecPath, "Codec", "Upcast"):
 		// The declaring receiver is *codec.Codec[T] whether the caller names it
@@ -856,27 +798,9 @@ func (x *extractor) noteShapeRefs(refs map[typeKey]bool, codec string) {
 	}
 }
 
-// codecDisagreement explains why c cannot share a manifest entry with a call
-// already recorded under the same sum and name, or "" when the two agree. Calls
-// no build includes together are one registration only if they say the same
-// thing: one entry cannot carry two versions, types or field shapes.
-func codecDisagreement(prev, c *Codec) string {
-	switch {
-	case prev.Version != c.Version:
-		return fmt.Sprintf("version %d there and version %d here", prev.Version, c.Version)
-	case prev.Type != c.Type:
-		return fmt.Sprintf("type %s there and type %s here", prev.Type, c.Type)
-	case !sameFields(prev.Fields, c.Fields):
-		return fmt.Sprintf("fields [%s] there and [%s] here", strings.Join(prev.Fields, ", "), strings.Join(c.Fields, ", "))
-	}
-	return ""
-}
-
 // upcastsToCodecs attaches each upcaster to the codec it is registered on. An
 // upcaster in a file a build constraint selects is refused with that file, so
-// one that reaches here is registered in every build: the extractor records no
-// per-build membership, and UpcastBuilds is filled only from a -base manifest
-// an older version wrote it into.
+// one that reaches here is registered in every build.
 func (x *extractor) upcastsToCodecs() {
 	for _, u := range x.upcasts {
 		c, ok := x.codecs[Codec{Sum: u.sum, Name: u.name}.key()]

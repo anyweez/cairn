@@ -16,18 +16,25 @@ import (
 )
 
 // qaBuildSelects reports whether the recorded constraint selects the build
-// goos/goarch describes. An empty constraint is every build.
+// goos/goarch describes. An empty constraint is every build. go/build answers
+// it from a file carrying the recorded constraint, so the comparison is with
+// the go command's own rule rather than a copy of it.
 func qaBuildSelects(t *testing.T, recorded, goos, goarch string) bool {
 	t.Helper()
-	if recorded == "" {
-		return true
+	src := "package probe\n"
+	if recorded != "" {
+		src = "//go:build " + recorded + "\n\n" + src
 	}
-	expr, err := parseBuild(recorded)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "probe.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctxt := build.Context{GOOS: goos, GOARCH: goarch, Compiler: "gc"}
+	built, err := ctxt.MatchFile(dir, "probe.go")
 	if err != nil {
-		t.Fatalf("the constraint this tool reads back is not one it can parse: %q: %v", recorded, err)
+		t.Fatalf("the constraint this tool reads back is not one go/build accepts: %q: %v", recorded, err)
 	}
-	tags := buildTags(goos, goarch)
-	return expr.Eval(func(tag string) bool { return tags[tag] })
+	return built
 }
 
 // TestQABuildMembershipIsTheConstraintTheGoCommandApplies holds the constraint

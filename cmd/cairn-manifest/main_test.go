@@ -532,41 +532,33 @@ func TestRunChecksTheBaseAcrossPlatforms(t *testing.T) {
 	}
 }
 
-// A stored type, or an upcaster, can move between builds without changing its
-// name, version or shape. The whole-module manifest is identical either way, so
-// the build membership the extractor records is the only place -base can see
-// that a platform lost the code path that reads its entries.
-func TestIncompatibleBuildMembership(t *testing.T) {
-	codec := func(build string, upcasts []int, upcastBuilds []UpcastBuild) Codec {
-		return Codec{Sum: "x.Event", Name: "x.happened", Version: 2, Build: build, Upcasts: upcasts, UpcastBuilds: upcastBuilds}
+// A base written by an older version recorded the build a registration and an
+// upcaster were selected by. This tool no longer writes or compares those keys,
+// but every manifest written before them still has to decode: the decoder
+// ignores a key the manifest has no field for, so -base does not refuse the
+// whole history of committed manifests.
+func TestBaseWithBuildFieldsStillDecodes(t *testing.T) {
+	const old = `codecs:
+  - sum: x.Event
+    name: x.happened
+    version: 1
+    type: x.Happened
+    build: linux
+    fields:
+      - 'a: string'
+    upcasts:
+      - 0
+    upcast_builds:
+      - version: 0
+        build: linux
+`
+	base, err := readBase("old.yaml", []byte(old))
+	if err != nil {
+		t.Fatalf("a base written before the build fields were dropped must still decode: %v", err)
 	}
-	for _, tc := range []struct {
-		name     string
-		old, now Codec
-		want     string
-	}{
-		{"registration unchanged in a constrained build", codec("linux", nil, nil), codec("linux", nil, nil), ""},
-		{"registration moved to another platform", codec("linux", nil, nil), codec("!linux", nil, nil), "moved out of a build that stored it"},
-		{"registration narrowed to one architecture", codec("linux", nil, nil), codec("linux && amd64", nil, nil), "moved out of a build that stored it"},
-		{"registration widened to every build", codec("linux", nil, nil), codec("", nil, nil), ""},
-		{"registration widened to everything but windows", codec("linux", nil, nil), codec("!windows", nil, nil), ""},
-		{"registration narrowed off an OS it implies", codec("linux", nil, nil), codec("linux && !android", nil, nil), "moved out of a build that stored it"},
-		{"registration widened to unix", codec("linux", nil, nil), codec("unix", nil, nil), ""},
-		{"registration narrowed behind a free tag", codec("tools", nil, nil), codec("tools && linux", nil, nil), "moved out of a build that stored it"},
-		{"registration widened off a free tag", codec("tools && linux", nil, nil), codec("tools", nil, nil), ""},
-		{"registration narrowed off darwin's implied OS", codec("darwin", nil, nil), codec("darwin && !ios", nil, nil), "moved out of a build that stored it"},
-		{"registration narrowed from every build", codec("", nil, nil), codec("windows", nil, nil), "moved out of a build that stored it"},
-		{"upcaster unchanged in a constrained build", codec("", []int{1}, []UpcastBuild{{Version: 1, Build: "linux"}}), codec("", []int{1}, []UpcastBuild{{Version: 1, Build: "linux"}}), ""},
-		{"upcaster moved to another platform", codec("", []int{1}, []UpcastBuild{{Version: 1, Build: "linux"}}), codec("", []int{1}, []UpcastBuild{{Version: 1, Build: "windows"}}), "upcaster from version 1 is registered only in"},
-		{"one of two upcasters moved", codec("", []int{1, 2}, nil), codec("", []int{1, 2}, []UpcastBuild{{Version: 2, Build: "windows"}}), "upcaster from version 2"},
-		{"upcaster widened to every build", codec("", []int{1}, []UpcastBuild{{Version: 1, Build: "windows"}}), codec("", []int{1}, nil), ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := strings.Join(Incompatible(&Manifest{Codecs: []Codec{tc.old}}, &Manifest{Codecs: []Codec{tc.now}}), "\n")
-			if tc.want == "" && got != "" || !strings.Contains(got, tc.want) {
-				t.Errorf("got %q, want %q", got, tc.want)
-			}
-		})
+	now := &Manifest{Codecs: []Codec{{Sum: "x.Event", Name: "x.happened", Version: 1, Type: "x.Happened", Fields: []string{"a: string"}, Upcasts: []int{0}}}}
+	if got := Incompatible(base, now); len(got) != 0 {
+		t.Errorf("an unchanged stored type must pass its own base, got %v", got)
 	}
 }
 

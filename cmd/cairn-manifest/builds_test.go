@@ -9,7 +9,6 @@ package main
 
 import (
 	"fmt"
-	"go/build"
 	"os"
 	"path/filepath"
 	"slices"
@@ -245,46 +244,6 @@ func TestFileBuildReadsTheFileNameAndTheBuildLine(t *testing.T) {
 		}
 		if got := fileBuild(path); got != tc.want {
 			t.Errorf("%s: build %q, want %q", tc.name, got, tc.want)
-		}
-	}
-}
-
-// The tags a build satisfies are the go command's rule, not this tool's: the
-// target's GOOS and GOARCH, the OS they imply, and "unix" for a unix-like
-// GOOS. buildTags carries a copy of go/build's unix table because the module
-// cannot import it, so this compares that copy with go/build itself rather
-// than with a second reading of the same docs.
-func TestBuildTagsMatchTheGoCommand(t *testing.T) {
-	goosTags, goarchTags := knownPlatformTags()
-	probes := []string{"unix"}
-	for tag := range goosTags {
-		probes = append(probes, tag)
-	}
-	for tag := range goarchTags {
-		probes = append(probes, tag)
-	}
-	slices.Sort(probes)
-
-	// The tag is not the last _segment of the name, so the file name states no
-	// constraint of its own and only the build line decides.
-	dir := t.TempDir()
-	for _, tag := range probes {
-		src := "//go:build " + tag + "\n\npackage probe\n"
-		if err := os.WriteFile(filepath.Join(dir, tag+"_probe.go"), []byte(src), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, pair := range platformPairs() {
-		ctxt := build.Context{GOOS: pair[0], GOARCH: pair[1], Compiler: "gc"}
-		tags := buildTags(pair[0], pair[1])
-		for _, tag := range probes {
-			match, err := ctxt.MatchFile(dir, tag+"_probe.go")
-			if err != nil {
-				t.Fatalf("%s/%s: %v", pair[0], pair[1], err)
-			}
-			if match != tags[tag] {
-				t.Errorf("%s/%s: go/build says %q is %t, buildTags says %t", pair[0], pair[1], tag, match, tags[tag])
-			}
 		}
 	}
 }
@@ -621,36 +580,6 @@ func Hash(s string) int {
 	}
 	if got := ruleIDs(m); !slices.Equal(got, []string{"C1"}) {
 		t.Errorf("rules: %v, want the plain package's rule", got)
-	}
-}
-
-// A codec is a duplicate only when one build selects both its files. The
-// recorded constraints are go build constraints, so two files can be exclusive
-// without naming opposite tags: linux and windows never meet, while linux and
-// amd64 do on every linux/amd64 build.
-func TestBuildsOverlap(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		a, b string
-		want bool
-	}{
-		{"every build and a platform", "", "linux", true},
-		{"two platforms", "linux", "windows", false},
-		{"a platform and a narrower build", "linux", "linux && amd64", true},
-		{"an OS and an architecture", "linux", "amd64", true},
-		{"an OS the other implies", "linux", "android", true},
-		{"a build and its negation", "linux", "!linux", false},
-		{"two disjoint narrow builds", "linux && amd64", "windows || darwin", false},
-		{"a free tag and a narrower build", "tools", "tools && linux", true},
-		{"one free tag on two platforms", "tools && linux", "tools && windows", false},
-		{"the unix tag and windows", "unix", "windows", false},
-		{"the unix tag and a unix OS", "unix", "darwin", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := buildsOverlap(tc.a, tc.b); got != tc.want {
-				t.Errorf("buildsOverlap(%q, %q) = %t, want %t", tc.a, tc.b, got, tc.want)
-			}
-		})
 	}
 }
 
