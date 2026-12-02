@@ -106,3 +106,110 @@ func TestBothOmissionOptionsHaveTheirOwnMarker(t *testing.T) {
 		t.Fatalf("fields() renders both options as %v, the same as one option alone: empty %v, zero %v", both, empty, zero)
 	}
 }
+
+// isZeroValueInner implements IsZero on the value receiver, so encoding/json
+// uses it for an omitzero field: a populated value is omitted even though it is
+// not the zero value of its type.
+type isZeroValueInner struct {
+	X int `json:"x"`
+}
+
+func (isZeroValueInner) IsZero() bool { return true }
+
+type isZeroValueOuter struct {
+	A isZeroValueInner `json:"a,omitzero"`
+}
+
+// isZeroPtrInner has the method on the pointer receiver only. encoding/json
+// boxes an unaddressable value to call it, so it still decides omission at a
+// registered type's root, where codec.Encode marshals a plain value.
+type isZeroPtrInner struct {
+	X int `json:"x"`
+}
+
+func (*isZeroPtrInner) IsZero() bool { return true }
+
+type isZeroPtrOuter struct {
+	A isZeroPtrInner `json:"a,omitzero"`
+}
+
+// isZeroBothOptions carries both omission options on a field whose type has
+// IsZero, so the render records the empty rule, the zero rule and the method.
+type isZeroBothOptions struct {
+	A isZeroValueInner `json:"a,omitempty,omitzero"`
+}
+
+func TestAnIsZeroMethodIsPartOfTheOmitzeroMarker(t *testing.T) {
+	declared := loadDeclaredTypes(t)
+	for _, tc := range []struct {
+		typ  string
+		want string
+	}{
+		{"isZeroValueOuter", "a?zero,iszero: {x: int}"},
+		{"isZeroPtrOuter", "a?zero,iszero: {x: int}"},
+		{"isZeroBothOptions", "a?empty,zero,iszero: {x: int}"},
+	} {
+		got := fields(declared.get(t, tc.typ))
+		if !slices.Contains(got, tc.want) {
+			t.Errorf("%s renders %q, want an entry %q", tc.typ, got, tc.want)
+		}
+	}
+}
+
+func TestAPointerReceiverIsZeroOmitsAnUnaddressableField(t *testing.T) {
+	// The reference for the marker above: encoding/json boxes the value to
+	// call the pointer method, so the populated field is omitted.
+	got, err := json.Marshal(isZeroPtrOuter{A: isZeroPtrInner{X: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != `{}` {
+		t.Fatalf("encoding/json wrote %s, so it did not consult the pointer-receiver IsZero and this fixture does not exercise it", got)
+	}
+}
+
+// isZeroAlways and isZeroNever have the same method presence with different
+// bodies. The body decides what is written, but it is not part of a rendered
+// shape, so editing it must not read as a wire-format change.
+type isZeroAlways struct {
+	X int `json:"x"`
+}
+
+func (isZeroAlways) IsZero() bool { return true }
+
+type isZeroNever struct {
+	X int `json:"x"`
+}
+
+func (isZeroNever) IsZero() bool { return false }
+
+type isZeroAlwaysHolder struct {
+	A isZeroAlways `json:"a,omitzero"`
+}
+
+type isZeroNeverHolder struct {
+	A isZeroNever `json:"a,omitzero"`
+}
+
+func TestEditingAnIsZeroMethodBodyIsNotAShapeChange(t *testing.T) {
+	declared := loadDeclaredTypes(t)
+	always := fields(declared.get(t, "isZeroAlwaysHolder"))
+	never := fields(declared.get(t, "isZeroNeverHolder"))
+	if !slices.Equal(always, never) {
+		t.Fatalf("two types whose IsZero bodies differ render differently, %q and %q, so editing the method reads as a wire-format change", always, never)
+	}
+	// They write different JSON for the same value: the manifest records that
+	// the method exists, which is what keeps adding or removing it visible,
+	// and not what it returns.
+	alwaysJSON, err := json.Marshal(isZeroAlwaysHolder{A: isZeroAlways{X: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	neverJSON, err := json.Marshal(isZeroNeverHolder{A: isZeroNever{X: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(alwaysJSON) == string(neverJSON) {
+		t.Fatalf("the two IsZero bodies write the same JSON (%s), so this fixture does not exercise the difference", alwaysJSON)
+	}
+}
