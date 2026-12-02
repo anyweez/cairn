@@ -13,6 +13,7 @@ package codec_test
 // cross-check.
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -271,9 +272,15 @@ func manifestSums(t *testing.T) map[string]string {
 
 	cmd := exec.Command("go", "-C", filepath.Join(root, "cmd", "cairn-manifest"),
 		"run", ".", "-dir", dir, "-o", "-")
-	out, err := cmd.CombinedOutput()
+	// The manifest is stdout. The toolchain writes to stderr — "go: downloading
+	// ..." on a cold module cache, for one — and mixing the two corrupts the
+	// YAML whenever it says anything, so keep them apart and report stderr only
+	// when the command fails.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("generating the manifest: %v\n%s", err, out)
+		t.Fatalf("generating the manifest: %v\n%s%s", err, stderr.String(), out)
 	}
 	var doc struct {
 		Codecs []struct {
