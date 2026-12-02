@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -37,10 +38,10 @@ type Projection struct {
 }
 
 // Validate reports the first thing wrong with how the projection is set up: no
-// store, no Name, a Name the ledger cannot store or index, or no Apply
-// function. The name keys its checkpoint, so an unnamed projection has no place
-// of its own in the log. CatchUp runs it first, so call it at startup to fail
-// before Run would.
+// store, no Name, a Name the ledger cannot store or index, no Apply function,
+// or a Kinds entry the ledger cannot filter by. The name keys its checkpoint,
+// so an unnamed projection has no place of its own in the log. CatchUp runs it
+// first, so call it at startup to fail before Run would.
 func (p *Projection) Validate() error {
 	fail := func(what string) error { return fmt.Errorf("cairn: projection %q: %s", p.Name, what) }
 	switch {
@@ -55,7 +56,24 @@ func (p *Projection) Validate() error {
 	// other text value cairn puts in a btree index: a longer one, or one with a
 	// NUL, otherwise reaches Postgres and fails every CatchUp with a raw error
 	// about an index row.
-	return validIndexedText("the Name of projection "+quoteText(p.Name), p.Name)
+	if err := validIndexedText("the Name of projection "+quoteText(p.Name), p.Name); err != nil {
+		return err
+	}
+	// Kinds is the filter readAll applies the global log with, and readAll
+	// refuses a kind that is empty, contains a slash, or is text Postgres cannot
+	// store. It applies that rule after the checkpoint has been read, on every
+	// CatchUp, and its error names neither the projection nor Kinds; checking it
+	// here means a Kinds list built from configuration is reported once at
+	// startup, with both.
+	for _, kind := range p.Kinds {
+		if err := validKind(kind); err != nil {
+			// validKind's message is already cairn-prefixed; fail adds the
+			// projection's name and its own prefix.
+			return fail(fmt.Sprintf("Kinds contains %s, which the ledger cannot filter by: %s",
+				quoteText(kind), strings.TrimPrefix(err.Error(), "cairn: ")))
+		}
+	}
+	return nil
 }
 
 // CatchUp applies every entry visible now, returning how many it applied.
