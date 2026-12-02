@@ -222,6 +222,11 @@ DELETE FROM cairn.outbox WHERE done_at IS NOT NULL`}},
 	// text, so a process on an earlier release keeps working across the change
 	// and after a rollback.
 	//
+	// The outbox's effect column moves with them: a handler is handed the effect
+	// from there, so an effect carrying opaque JSON or its own number text would
+	// otherwise reach its handler re-serialised even though the entry's effects
+	// kept their bytes.
+	//
 	// The refusal CHECK uses json's text, because json has no equality operator.
 	// Every empty events or effects value is written as exactly "[]" by
 	// json.Marshal, and a jsonb value converted by this migration has the same
@@ -236,7 +241,8 @@ ALTER TABLE cairn.entries
     ALTER COLUMN effects TYPE json USING effects::json,
     ALTER COLUMN extra TYPE json USING extra::json;
 ALTER TABLE cairn.entries ADD CONSTRAINT entries_refusal_inert
-    CHECK (refusal IS NULL OR (events::text = '[]' AND effects::text = '[]'))`}},
+    CHECK (refusal IS NULL OR (events::text = '[]' AND effects::text = '[]'));
+ALTER TABLE cairn.outbox ALTER COLUMN effect TYPE json USING effect::json`}},
 }
 
 // Migrate brings the cairn schema up to date. It is safe to call from every

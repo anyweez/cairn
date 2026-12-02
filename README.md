@@ -300,7 +300,8 @@ divergences, err := accounts.VerifyAll(ctx) // would today's code decide the sam
   refusals free of events and effects. Every entry column is stored as the
   bytes `json.Marshal` wrote, so a retry, `ReadStream` and `Verify` see the
   message, result, events, effects and metadata the decider produced rather
-  than a re-serialised version of them.
+  than a re-serialised version of them. An effect reaches its handler with the
+  same bytes, because the outbox keeps it the same way.
 - **No gaps for readers of the global log.** `ReadAll` and projections hold
   back entries from transactions that are still in flight until every older
   transaction has finished, so a reader never skips past an entry that
