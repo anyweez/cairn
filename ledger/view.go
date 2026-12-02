@@ -77,10 +77,15 @@ func (e *viewFailure) Unwrap() error { return e.error }
 
 // viewError names the view that queued a failing statement. Errors from the
 // ledger's own statements already say what failed.
+//
+// It re-wraps err rather than the *batchError inside it. send may already have
+// wrapped that in a *recordedError or *unknownOutcomeError, and rebuilding the
+// error from the inner *batchError alone would leave the caller unable to tell
+// a recorded message from a rolled-back one.
 func viewError[S any](err error, at Loaded[S]) error {
 	var failed *batchError
 	if errors.As(err, &failed) {
-		return fmt.Errorf("cairn: view %s at %s#%d: %w", failed.owner, at.Stream, at.Seq, failed)
+		return fmt.Errorf("cairn: view %s at %s#%d: %w", failed.owner, at.Stream, at.Seq, err)
 	}
 	return err
 }
