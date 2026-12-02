@@ -221,6 +221,31 @@ func TestFrameworkRulesCatchMutants(t *testing.T) {
 			rule: "D1",
 		},
 		{
+			// The clock moves once per message and never inside one, so the two
+			// calls a step makes agree and only a decision compared across
+			// messages differs. The state advances as usual, so the same state and
+			// message never come round again: the pair has to be decided a second
+			// time for the clock to be seen at all. Effects are compared by no
+			// other rule, so the hidden input reaches D1 and nothing else.
+			name: "Decide stamps a clock that moves between messages",
+			mutate: func(m *acct) {
+				now := 0
+				draw := m.Messages
+				m.Messages = func(t *rapid.T, a account) msg {
+					now++
+					return draw(t, a)
+				}
+				m.Decider.Decide = func(a account, msg msg) decision {
+					d := decide(a, msg)
+					if !d.Refused() {
+						d.Effects = append(d.Effects, lowBalance{Balance: now})
+					}
+					return d
+				}
+			},
+			rule: "D1",
+		},
+		{
 			name: "Decide panics instead of refusing",
 			mutate: func(m *acct) {
 				m.Decider.Decide = func(a account, msg msg) decision {

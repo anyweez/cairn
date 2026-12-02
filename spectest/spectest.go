@@ -67,10 +67,14 @@ type Machine[S, M, R, Ev, Ef any] struct {
 	Steps int
 
 	// Codecs, when given, are round-tripped on every message, accepted result,
-	// event and effect. A nil codec in the set is not checked. A message the
-	// decider refused is not round-tripped when the codec cannot store it: the
-	// ledger answers the refusal without writing an entry, so the message never
-	// has to survive a codec.
+	// event and effect. A nil codec in the set is not checked. Decide, Evolve,
+	// the laws and the models are handed the values the codec stores — the
+	// message and each event encoded into its own envelope and decoded back — so
+	// a codec that changes a value is judged as the ledger judges it, not
+	// against a state no stream reaches. A message the decider refused is not
+	// round-tripped when the codec cannot store it: the ledger answers the
+	// refusal without writing an entry, so the message never has to survive a
+	// codec.
 	Codecs *codec.Set[M, R, Ev, Ef]
 
 	// Snapshots says the state is persisted as JSON, so it must round-trip.
@@ -185,6 +189,26 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 	m.checkState(j, state)
 	m.checkSnapshot(j, state)
 
+	// D1 is judged at two spans. Within a step Decide is called twice on one
+	// state and message, which catches an input that moves between two calls.
+	// An input that moves only between messages — a clock read once per
+	// request, a counter the generator bumps, a cache the decider owns — agrees
+	// across that pair and differs a message later, so the previous step's
+	// state and message are decided once more at the start of each step. Every
+	// step's pair is thus decided at two instants, and the spans they cover run
+	// from the first message to the last, so an input that moves at least once
+	// while the run runs is compared and fails. An input that moves more slowly
+	// than the whole run — a wall clock ticking once a second across a check
+	// that takes microseconds — is beyond a fast check however often it samples
+	// the run, and shows up as an Emitted divergence in Verify against stored
+	// history instead.
+	var (
+		priorState    S
+		priorMsg      M
+		priorDecision cairn.Decision[R, Ev, Ef]
+		havePrior     bool
+	)
+
 	var events []Ev
 	steps := rapid.IntRange(1, m.Steps).Draw(rt, "steps")
 	for step := 1; step <= steps; step++ {
@@ -201,23 +225,53 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 		msg := m.Messages(rt, clone(state))
 		trace = append(trace, fmt.Sprintf("%d. %s", step, describe(msg)))
 
-		before := fingerprint(state)
-		// Each call gets its own copy of the message as sent, the way the
-		// ledger gives Decide the value it decoded from the caller's envelope.
-		// One live value shared by both calls would answer "did the first call
-		// change its input?" under D1's name; msg stays as sent for the trace
-		// and the codec round trip, which is what the ledger stores.
-		first, ok := guard(func() cairn.Decision[R, Ev, Ef] { return m.Decider.Decide(state, clone(msg)) })
-		j(Total, spec.Check(ok, "Decide panicked on %+v: %v", msg, first.panic))
-		decision := first.value
-		j(Isolated, spec.Check(fingerprint(state) == before, "Decide modified its state for %+v", msg))
+		// D1's wider span: the previous step's state and message, decided again
+		// after a message has passed. Each call gets its own copy of the
+		// message, as the pair below does, so a decider that normalises its
+		// input is judged on the value the ledger hands it and not on the one
+		// the earlier call left behind.
+		if havePrior {
+			again, againOK := guard(func() cairn.Decision[R, Ev, Ef] {
+				return m.Decider.Decide(clone(priorState), clone(priorMsg))
+			})
+			j(Total, spec.Check(againOK, "Decide panicked when called again with %+v: %v", priorMsg, again.panic))
+			if againOK {
+				j(Deterministic, spec.Check(codec.EqualRoundTripped(priorDecision, again.value),
+					"decided %+v, then %+v a message later", priorDecision, again.value))
+			}
+		}
 
-		second, secondOK := guard(func() cairn.Decision[R, Ev, Ef] { return m.Decider.Decide(state, clone(msg)) })
-		j(Total, spec.Check(secondOK, "Decide panicked on its second call with %+v: %v", msg, second.panic))
-		j(Isolated, spec.Check(fingerprint(state) == before, "Decide modified its state on its second call for %+v", msg))
+		before := fingerprint(state)
+		// Decide is handed the message the ledger hands it: the value decoded
+		// back from the envelope the entry stores, which is also the message a
+		// replay reads. A codec changes a message without changing the instant
+		// — it keeps a time's offset and drops its zone name — and D6 tolerates
+		// that, so a decider that reads the name would otherwise be judged
+		// against a state no stream reaches. msg stays as sent for the trace and
+		// for D6, which judges the message the caller sent and the entry holds;
+		// the laws, changes and models get the same value Decide did, so a
+		// transition is one the ledger can produce.
+		on := m.storedMessage(msg)
+		// Each call gets its own copy of that value: one live value shared by
+		// both calls would answer "did the first call change its input?" under
+		// D1's name.
+		first, ok := guard(func() cairn.Decision[R, Ev, Ef] { return m.Decider.Decide(state, clone(on)) })
+		j(Total, spec.Check(ok, "Decide panicked on %+v: %v", on, first.panic))
+		decision := first.value
+		j(Isolated, spec.Check(fingerprint(state) == before, "Decide modified its state for %+v", on))
+
+		second, secondOK := guard(func() cairn.Decision[R, Ev, Ef] { return m.Decider.Decide(state, clone(on)) })
+		j(Total, spec.Check(secondOK, "Decide panicked on its second call with %+v: %v", on, second.panic))
+		j(Isolated, spec.Check(fingerprint(state) == before, "Decide modified its state on its second call for %+v", on))
 		if ok && secondOK {
 			j(Deterministic, spec.Check(codec.EqualRoundTripped(decision, second.value),
 				"decided %+v, then %+v", decision, second.value))
+		}
+		if ok {
+			// The decision is copied: the run goes on to hand it to the codecs and
+			// the laws, and a write through one of those would otherwise look like
+			// a decider whose answer moved between messages.
+			priorState, priorMsg, priorDecision, havePrior = clone(state), clone(on), clone(decision), true
 		}
 
 		j(RefusalInert, spec.Check(!decision.Refused() || (len(decision.Events) == 0 && len(decision.Effects) == 0),
@@ -229,16 +283,12 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 		// is reached, and each is checked against the invariants — not only the
 		// state the whole message nets to.
 		var folded []S
-		// The ledger stores a decision's events before it folds them, so a
-		// reload folds the values Decide produced. It writes every event in its
-		// own envelope and folds the value decoded back, so two events that
-		// name one pointer, map or slice reach Evolve as two values and a write
-		// through one cannot reach its sibling. Copy each event on its own for
-		// the same reason — one clone of the whole slice keeps the sharing — and
-		// keep the decided events as the ones the ledger stores and D6
-		// round-trips.
-		for _, decided := range decision.Events {
-			e := clone(decided)
+		// The ledger stores a decision's events before it folds them, and folds
+		// the values it reads back: every event in its own envelope, decoded on
+		// its own. So two events that name one pointer, map or slice reach
+		// Evolve as two values, and a value the codec changes reaches it as the
+		// stored value. The decided events stay the ones D6 round-trips.
+		for _, e := range m.storedEvents(decision.Events) {
 			mark := fingerprint(after)
 			next, ok := guard(func() S { return m.Decider.Evolve(after, e) })
 			j(Total, spec.Check(ok, "Evolve panicked on %+v: %v", e, next.panic))
@@ -256,27 +306,24 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 
 		m.checkCodecs(j, msg, decision)
 
-		tr := spec.Transition[S, M, R, Ev, Ef]{Before: state, Msg: msg, Decision: decision, After: after}
+		tr := spec.Transition[S, M, R, Ev, Ef]{Before: state, Msg: on, Decision: decision, After: after}
 		for _, l := range m.Laws {
 			j(l.Rule, checked(func() spec.Verdict { return l.Check(clone(tr)) }))
 		}
 		for _, c := range m.Changes {
-			j(c.Rule, checked(func() spec.Verdict { return c.Check(clone(state), clone(msg), clone(after)) }))
+			j(c.Rule, checked(func() spec.Verdict { return c.Check(clone(state), clone(on), clone(after)) }))
 		}
 		for i, r := range models {
-			for _, v := range r.step(msg, decision.Result, decision.Refusal, after) {
+			for _, v := range r.step(on, decision.Result, decision.Refusal, after) {
 				j(m.Models[i].rule(), v)
 			}
 		}
 
-		// D5 replays the history the ledger stores: every event in its own
-		// envelope, each decoded on its own, so no two events share a value a
-		// fold can write through. Copy each event on its own, as the fold above
-		// does, rather than appending the live values the whole decision still
-		// shares.
-		for _, e := range decision.Events {
-			events = append(events, clone(e))
-		}
+		// D5 replays the history the ledger stores, decoded again as a reload
+		// decodes it: every event in its own envelope, so no two events share a
+		// value a fold can write through, and the replayed value is the stored
+		// one rather than the event the fold above left behind.
+		events = append(events, m.storedEvents(decision.Events)...)
 		state = after
 		// Checked where they always were, after the laws and changes, so a
 		// transition a law already rejects stays attributed to that law. A
@@ -337,6 +384,67 @@ func (m Machine[S, M, R, Ev, Ef]) checkSnapshot(j func(spec.Rule, spec.Verdict),
 		}
 		return spec.Fail("state %s came back as %s (%v)", describeRoundTrip(state), describeRoundTrip(back), err)
 	}))
+}
+
+// storedMessage is the message the ledger hands Decide: the value decoded back
+// from the envelope the entry stores, which is what a replay reads. Without a
+// message codec there is no stored copy, so the message as sent is all the
+// checker has; a message the codec cannot store is decided as it was sent too,
+// exactly as the ledger decides a message it cannot encode, and D6 reports it.
+// A codec that panics is reported by D6 when checkCodecs runs the same round
+// trip, so the run goes on with the message as sent.
+func (m Machine[S, M, R, Ev, Ef]) storedMessage(msg M) M {
+	if m.Codecs == nil {
+		return msg
+	}
+	stored, ok := guard(func() M { v, _ := storedAs(m.Codecs.Messages, msg); return v })
+	if !ok {
+		return msg
+	}
+	return stored.value
+}
+
+// storedEvents is the decision's events as the ledger folds them: each encoded
+// and decoded on its own, so a value the codec changes and two events that
+// share one object both arrive as the values a stream stores and reloads. An
+// event the codec cannot store is copied as Decide produced it, so the run
+// still folds a value and D6 reports the one that cannot be stored. Each call
+// decodes afresh, so a fold's write cannot reach a later replay.
+func (m Machine[S, M, R, Ev, Ef]) storedEvents(decided []Ev) []Ev {
+	var c *codec.Codec[Ev]
+	if m.Codecs != nil {
+		c = m.Codecs.Events
+	}
+	out := make([]Ev, len(decided))
+	for i, e := range decided {
+		stored, ok := guard(func() Ev { v, _ := storedAs(c, e); return v })
+		if !ok {
+			out[i] = clone(e)
+			continue
+		}
+		out[i] = stored.value
+	}
+	return out
+}
+
+// storedAs is the round trip the ledger writes for one message or event: v
+// encoded into its own envelope and decoded back out of it. ok is false when
+// there is no codec or it cannot store v; the value returned is then a copy of
+// v, which the run goes on with so that D6 can report the value that could not
+// be stored.
+func storedAs[T any](c *codec.Codec[T], v T) (T, bool) {
+	if c == nil {
+		return clone(v), false
+	}
+	env, err := c.Encode(v)
+	if err != nil {
+		return clone(v), false
+	}
+	back, err := c.Decode(env)
+	if err != nil {
+		return clone(v), false
+	}
+	return back, true
 }
 
 func (m Machine[S, M, R, Ev, Ef]) checkCodecs(j func(spec.Rule, spec.Verdict), msg M, d cairn.Decision[R, Ev, Ef]) {

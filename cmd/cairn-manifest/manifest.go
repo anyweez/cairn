@@ -66,8 +66,10 @@ type Codec struct {
 	// Fields is the JSON shape of the type: one "name: shape" per field, with
 	// the field's omission options after the name: "?" for omitempty, "?zero"
 	// for omitzero, and "?empty,zero" for both, since the three rules omit
-	// different values. A literal "?" in the name is doubled so it can't be
-	// read as that marker.
+	// different values. An omitzero field whose type has an IsZero() bool
+	// method adds ",iszero", because that method decides omission before
+	// reflect.Value.IsZero does. A literal "?" in the name is doubled so it
+	// can't be read as that marker.
 	Fields []string `yaml:"fields"`
 }
 
@@ -357,7 +359,7 @@ func (x *extractor) extract(pkgs []*packages.Package) {
 			}
 		}
 		for _, f := range p.Syntax {
-			name := p.Fset.File(f.Pos()).Name()
+			name := sourceFile(p, f)
 			if x.seen[name] {
 				// The package's test variant reads the file too, and one
 				// reading is the answer.
@@ -367,6 +369,26 @@ func (x *extractor) extract(pkgs []*packages.Package) {
 			x.file(p, f, name)
 		}
 	}
+}
+
+// sourceFile names the source file f was written from. A cgo package is read
+// through the copies cmd/cgo generates into the build cache, and those copies
+// are the only syntax trees the load has: each copy's line directives name the
+// file it was generated from. Naming the copy instead would leave the source
+// looking unread to the module walk, and readInBuild cannot read it -- a file
+// importing "C" is not something go/packages can type-check from its original
+// text. A generated file that names no source in the package -- cgo's own
+// _cgo_gotypes.go -- keeps its generated name, since it is not a module file
+// the walk looks for.
+func sourceFile(p *packages.Package, f *ast.File) string {
+	name := p.Fset.File(f.Pos()).Name()
+	if slices.Contains(p.GoFiles, name) {
+		return name
+	}
+	if orig := p.Fset.Position(f.Pos()).Filename; slices.Contains(p.GoFiles, orig) {
+		return orig
+	}
+	return name
 }
 
 // generatedTestMain reports whether p is the main package the go command

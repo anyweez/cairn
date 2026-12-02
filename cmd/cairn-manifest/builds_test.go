@@ -458,6 +458,61 @@ var AliasRule = Alias{ID: "T2", Kind: spec.Can, Status: spec.Proposed, Statement
 	}
 }
 
+// A cgo file is read through cmd/cgo's generated copy of it, so it needs no
+// second read even when it is the only file in its package and declares
+// nothing the manifest lists. A host whose environment has cgo off reads no
+// such file at all, and the manifest is the module's rather than the host's, so
+// the build that reads the file has cgo on however the tool was started.
+func TestACgoFileInItsOwnPackageIsReadWithCgoOff(t *testing.T) {
+	dir := writeModule(t, `module example.com/ownpackage
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"events.go": `package ownpackage
+
+import "github.com/anyweez/cairn/spec"
+
+var CommonRule = spec.Rule{ID: "C1", Kind: spec.Can, Status: spec.Proposed, Statement: "Declared in ordinary Go."}
+`,
+		"native/helper.go": `package native
+
+/*
+#include <stdlib.h>
+*/
+import "C"
+
+import "unsafe"
+
+func Hash(s string) int {
+	p := C.CString(s)
+	defer C.free(unsafe.Pointer(p))
+	return len(s)
+}
+`,
+	})
+
+	// A host with no working cgo toolchain cannot read the package at all, and
+	// this is asked before cgo is turned off so a skip means the toolchain, not
+	// the defect: the package alone does not walk the module, and the load reads
+	// the cgo file through its generated copy either way.
+	if _, err := Extract(dir, "./native"); err != nil {
+		t.Skipf("this host cannot read a cgo package: %v", err)
+	}
+
+	t.Setenv("CGO_ENABLED", "0")
+	m, err := Extract(dir, "./...")
+	if err != nil {
+		t.Fatalf("a module holding a cgo file in its own package cannot produce its manifest with cgo off: %v", err)
+	}
+	if got := ruleIDs(m); !slices.Equal(got, []string{"C1"}) {
+		t.Errorf("rules: %v, want the plain package's rule", got)
+	}
+}
+
 // A codec is a duplicate only when one build selects both its files. The
 // recorded constraints are go build constraints, so two files can be exclusive
 // without naming opposite tags: linux and windows never meet, while linux and

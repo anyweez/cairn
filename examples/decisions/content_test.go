@@ -138,3 +138,47 @@ func TestErasureRemovesARationaleAReopenCleared(t *testing.T) {
 		t.Fatalf("divergences after erasure: %v", divergences)
 	}
 }
+
+// The rows of a slot are the versions of one field in the order their messages
+// were recorded — the order they were stored in, for a row written straight into
+// the table — and only the last is a row the decision's state can name: a later
+// request replaces an earlier one. Deleting an older version releases only that
+// row, whichever member wrote the rows after it; deleting the last still
+// releases the versions it replaced.
+func TestDeletingAnOlderRowLeavesTheRowsStoredAfterIt(t *testing.T) {
+	content := NewContent()
+	ana := content.Member("ana")
+	ben := content.Member("ben")
+
+	first := content.PutFor("title/d-1", ana, "Ana's first question")
+	second := content.PutFor("title/d-1", ana, "Ana's second question")
+	third := content.PutFor("title/d-1", ben, "Ben's question")
+
+	// The oldest row was replaced twice; neither replacement is its to erase.
+	content.Delete(first)
+	if got := content.Text(second); got != "Ana's second question" {
+		t.Fatalf("deleting the oldest row removed the row stored after it: %q", got)
+	}
+	if got := content.Text(third); got != "Ben's question" {
+		t.Fatalf("deleting the oldest row removed the current row another member wrote: %q", got)
+	}
+
+	// A row replaced by a later one is not the row a state names either.
+	content.Delete(second)
+	if got := content.Text(third); got != "Ben's question" {
+		t.Fatalf("deleting a replaced row removed its replacement: %q", got)
+	}
+
+	// The control: the newest row of a slot releases the older rows it
+	// replaced, which is how the documented erasure reaches them. A slot of its
+	// own, so the deletes above cannot make this pass.
+	old := content.PutFor("rationale/d-2", ana, "the old outcome")
+	current := content.PutFor("rationale/d-2", ben, "the current outcome")
+	content.Delete(current)
+	if got := content.Text(old); got != "" {
+		t.Fatalf("deleting the current row left the row it replaced behind: %q", got)
+	}
+	if got := content.Text(current); got != "" {
+		t.Fatalf("the row the state named survived deletion: %q", got)
+	}
+}
