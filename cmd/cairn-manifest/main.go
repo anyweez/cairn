@@ -602,112 +602,167 @@ func canonicalFields(fields []string) []string {
 
 // canonicalShape returns a rendered field entry with the members of every
 // struct it holds sorted, so reordering a nested struct's fields leaves it
-// unchanged. The walk is recursive because a member's shape may hold structs of
-// its own, and it counts brackets rather than searching for ", " because a
-// generic type name or a function signature holds commas that do not separate
-// members.
-//
-// An entry is "name: shape", and a JSON name may legally hold "{" or "[" (see
-// isValidTag), so the name is not structure. Starting the walk at the entry's
-// first "{" put it inside such a name, where the brackets never match and the
-// members went unsorted: a harmless reorder was then reported as a wire
-// change. The walk starts at the shape instead, found by shapeStart.
+// unchanged. An entry is "name: shape", and a JSON name may legally hold "{",
+// "[", "(", their closers or even ": " (see isValidTag), so the name cannot be
+// found by balancing brackets across it. Instead the shape is parsed as a
+// shape, and the first ": " whose remainder is a whole shape is the separator:
+// a ": " in the name is followed by more of the name before the real shape.
 func canonicalShape(entry string) string {
-	prefix, shape := "", entry
-	if at, ok := shapeStart(entry); ok {
-		prefix, shape = entry[:at], entry[at:]
+	if c, ok := canonicalEntry(entry); ok {
+		return c
 	}
-	open := strings.IndexByte(shape, '{')
-	if open < 0 {
-		return entry
-	}
-	close, ok := matchingClose(shape, open)
-	if !ok {
-		// A shape the shaper does not normally produce: a JSON name nested in
-		// it may hold "{", which makes the rendering ambiguous. Compare it as it
-		// is rather than risk folding two shapes that are not the same one.
-		return entry
-	}
-	members := splitMembers(shape[open+1 : close])
-	for i, m := range members {
-		members[i] = canonicalShape(m)
-	}
-	slices.Sort(members)
-	return prefix + shape[:open] + "{" + strings.Join(members, ", ") + "}" + canonicalShape(shape[close+1:])
+	// A rendering the shaper does not produce, such as one already canonicalised
+	// by hand. Compare it as it is rather than risk folding two different shapes.
+	return entry
 }
 
-// shapeStart returns where the shape begins in a rendered field entry,
-// "name: shape". A shape is a rendered type expression, so its brackets are
-// balanced, while the name may hold "{", "[" or even ": " itself. The shape is
-// therefore what follows the last ": " the rest of the entry balances from: a
-// ": " inside the shape stands inside a bracket, so what follows it has
-// unmatched closers and cannot qualify.
-func shapeStart(entry string) (int, bool) {
-	start := -1
+// canonicalEntry canonicalises "name: shape", leaving the name and any omission
+// marker exactly as they were rendered. It takes the first ": " whose remainder
+// is a complete shape. A later ": " can only be inside the shape, where it
+// leaves an unmatched closer behind it, unless the name itself holds "{": then
+// the earlier split folds the rest of the name and the real shape into one
+// struct's only member. Every struct in the real shape is still sorted there,
+// just one level deeper.
+func canonicalEntry(entry string) (string, bool) {
 	for i := 0; i+2 <= len(entry); i++ {
-		if entry[i] == ':' && entry[i+1] == ' ' && balanced(entry[i+2:]) {
-			start = i + 2
+		if entry[i] != ':' || entry[i+1] != ' ' {
+			continue
+		}
+		if shape, ok := canonicalShapeRange(entry, i+2, len(entry)); ok {
+			return entry[:i+2] + shape, true
 		}
 	}
-	return start, start >= 0
+	return "", false
 }
 
-// balanced reports whether every bracket s opens is closed again.
-func balanced(s string) bool {
+// canonicalShapeRange parses the shape in s[start:end] and returns it with the
+// members of every struct sorted. The range is the whole shape, which is what
+// lets a struct's closing brace be known without balancing brackets through the
+// names it holds.
+func canonicalShapeRange(s string, start, end int) (string, bool) {
+	if start >= end {
+		return "", false
+	}
+	shape := s[start:end]
+	switch {
+	case shape[0] == '*':
+		inner, ok := canonicalShapeRange(s, start+1, end)
+		if !ok {
+			return "", false
+		}
+		return "*" + inner, true
+	case strings.HasPrefix(shape, "[]"):
+		inner, ok := canonicalShapeRange(s, start+2, end)
+		if !ok {
+			return "", false
+		}
+		return "[]" + inner, true
+	case shape[0] == '[':
+		i := start + 1
+		for i < end && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == start+1 || i >= end || s[i] != ']' {
+			return "", false
+		}
+		inner, ok := canonicalShapeRange(s, i+1, end)
+		if !ok {
+			return "", false
+		}
+		return s[start:i+1] + inner, true
+	case strings.HasPrefix(shape, "map["):
+		for i := start + 4; i < end; i++ {
+			if s[i] != ']' {
+				continue
+			}
+			key, keyOK := canonicalShapeRange(s, start+4, i)
+			value, valueOK := canonicalShapeRange(s, i+1, end)
+			if keyOK && valueOK {
+				return "map[" + key + "]" + value, true
+			}
+		}
+		return "", false
+	case strings.HasPrefix(shape, "string("):
+		if s[end-1] != ')' {
+			return "", false
+		}
+		inner, ok := canonicalShapeRange(s, start+7, end-1)
+		if !ok {
+			return "", false
+		}
+		return "string(" + inner + ")", true
+	case shape[0] == '{':
+		if s[end-1] != '}' {
+			return "", false
+		}
+		members, ok := canonicalMembers(s[start+1 : end-1])
+		if !ok {
+			return "", false
+		}
+		slices.Sort(members)
+		return "{" + strings.Join(members, ", ") + "}", true
+	default:
+		if !bareShape(s, start, end) {
+			return "", false
+		}
+		return shape, true
+	}
+}
+
+// canonicalMembers canonicalises a struct's rendered body, one member at a
+// time, from the right. A JSON name cannot hold a comma, so the last comma that
+// leaves both a complete member and a complete body before it separates the
+// last member. Commas inside that member's shape leave the parent's closing
+// bracket at the end of the suffix, which no single shape balances, and a comma
+// inside its omission marker leaves a prefix that is not a complete member. The
+// space the shaper writes after a comma is not part of the next name, though a
+// name that begins with a space keeps it.
+func canonicalMembers(body string) ([]string, bool) {
+	for i := len(body) - 1; i >= 0; i-- {
+		if body[i] != ',' {
+			continue
+		}
+		rest := body[i+1:]
+		if strings.HasPrefix(rest, " ") {
+			rest = rest[1:]
+		}
+		member, ok := canonicalEntry(rest)
+		if !ok {
+			continue
+		}
+		before, ok := canonicalMembers(body[:i])
+		if !ok {
+			continue
+		}
+		return append(before, member), true
+	}
+	member, ok := canonicalEntry(body)
+	if !ok {
+		return nil, false
+	}
+	return []string{member}, true
+}
+
+// bareShape reports whether s[start:end] is a rendered shape with no struct of
+// its own to sort: a basic name, a named type, or a function, channel or
+// generic type. Its brackets balance, so a comma or colon at the top level means
+// the range is not one shape but a fragment of a wider rendering.
+func bareShape(s string, start, end int) bool {
 	depth := 0
-	for i := 0; i < len(s); i++ {
+	for i := start; i < end; i++ {
 		switch s[i] {
 		case '{', '[', '(':
 			depth++
 		case '}', ']', ')':
+			if depth == 0 {
+				return false
+			}
 			depth--
-			if depth < 0 {
+		case ',', ':':
+			if depth == 0 {
 				return false
 			}
 		}
 	}
 	return depth == 0
-}
-
-// matchingClose returns the index of the bracket that closes the one at open.
-func matchingClose(s string, open int) (int, bool) {
-	depth := 0
-	for i := open; i < len(s); i++ {
-		switch s[i] {
-		case '{', '[', '(':
-			depth++
-		case '}', ']', ')':
-			depth--
-			if depth == 0 {
-				return i, true
-			}
-		}
-	}
-	return 0, false
-}
-
-// splitMembers splits a struct's rendered body at the commas that separate its
-// fields, ignoring the commas nested in a member's own shape. Exactly the one
-// space the shaper writes after a comma is dropped, so a JSON name that begins
-// with a space keeps it.
-func splitMembers(body string) []string {
-	var members []string
-	depth, start := 0, 0
-	for i := 0; i < len(body); i++ {
-		switch body[i] {
-		case '{', '[', '(':
-			depth++
-		case '}', ']', ')':
-			depth--
-		case ',':
-			if depth == 0 {
-				members = append(members, body[start:i])
-				start = i + 1
-				if start < len(body) && body[start] == ' ' {
-					start++
-				}
-			}
-		}
-	}
-	return append(members, body[start:])
 }

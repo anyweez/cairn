@@ -66,8 +66,10 @@ type Codec struct {
 	// Fields is the JSON shape of the type: one "name: shape" per field, with
 	// the field's omission options after the name: "?" for omitempty, "?zero"
 	// for omitzero, and "?empty,zero" for both, since the three rules omit
-	// different values. A literal "?" in the name is doubled so it can't be
-	// read as that marker.
+	// different values. An omitzero field whose type has an IsZero() bool
+	// method adds ",iszero", because that method decides omission before
+	// reflect.Value.IsZero does. A literal "?" in the name is doubled so it
+	// can't be read as that marker.
 	Fields []string `yaml:"fields"`
 }
 
@@ -360,7 +362,7 @@ func (x *extractor) extract(pkgs []*packages.Package) {
 			}
 		}
 		for _, f := range p.Syntax {
-			name := p.Fset.File(f.Pos()).Name()
+			name := sourceFile(p, f)
 			if x.seen[name] {
 				continue
 			}
@@ -368,6 +370,26 @@ func (x *extractor) extract(pkgs []*packages.Package) {
 			x.file(p, f, name)
 		}
 	}
+}
+
+// sourceFile names the source file f was written from. A cgo package is read
+// through the copies cmd/cgo generates into the build cache, and those copies
+// are the only syntax trees the load has: each copy's line directives name the
+// file it was generated from. Naming the copy instead would leave the source
+// looking unread to the module walk, and readInBuild cannot read it -- a file
+// importing "C" is not something go/packages can type-check from its original
+// text. A generated file that names no source in the package -- cgo's own
+// _cgo_gotypes.go -- keeps its generated name, since it is not a module file
+// the walk looks for.
+func sourceFile(p *packages.Package, f *ast.File) string {
+	name := p.Fset.File(f.Pos()).Name()
+	if slices.Contains(p.GoFiles, name) {
+		return name
+	}
+	if orig := p.Fset.Position(f.Pos()).Filename; slices.Contains(p.GoFiles, orig) {
+		return orig
+	}
+	return name
 }
 
 // generatedTestMain reports whether p is the main package the go command
@@ -968,23 +990,25 @@ func unaliasedNamed(n *types.Named) types.Type {
 	return inst
 }
 
-// unaliasedInterface rebuilds an interface with its methods' parameter names
-// dropped. The empty interface is returned unchanged: rebuilding it would turn
-// the universe's `any` back into an `interface{}`.
+// unaliasedInterface rebuilds an interface as reflect exposes it: its method
+// set is flat and its methods' parameter names are dropped. reflect has already
+// flattened an embedded interface into the methods it contributes, so a sum
+// written `interface{fmt.Stringer}` is `interface{String() string}` to the
+// runtime; keeping the embed here would name one correct codec two ways and
+// fail codec.CheckRegistrations in both directions. The empty interface is
+// returned unchanged: rebuilding it would turn the universe's `any` back into
+// an `interface{}`.
 func unaliasedInterface(t *types.Interface) types.Type {
 	if t.NumMethods() == 0 && t.NumEmbeddeds() == 0 {
 		return t
 	}
-	methods := make([]*types.Func, t.NumExplicitMethods())
+	t.Complete()
+	methods := make([]*types.Func, t.NumMethods())
 	for i := range methods {
-		m := t.ExplicitMethod(i)
+		m := t.Method(i)
 		methods[i] = types.NewFunc(m.Pos(), m.Pkg(), m.Name(), withoutParamNames(m.Type().(*types.Signature)))
 	}
-	embeds := make([]types.Type, t.NumEmbeddeds())
-	for i := range embeds {
-		embeds[i] = unaliased(t.EmbeddedType(i))
-	}
-	iface := types.NewInterfaceType(methods, embeds)
+	iface := types.NewInterfaceType(methods, nil)
 	iface.Complete()
 	return iface
 }

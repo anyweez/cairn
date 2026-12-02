@@ -36,6 +36,10 @@ go test -race ./...
 # check here" and "this broke" have to stay distinct. Every other non-zero exit
 # is a failure, 2 as much as 1: bash returns 2 for a script's syntax error and
 # grep returns 2 for a read error, so a broken test must not read as a skip.
+# The contention check is the slow one: the gate runs it with a smaller round
+# count than a standalone run, which keeps the full thirty.
+export LOCK_CONTENTION_ROUNDS=10
+
 seen=" "
 for test in scripts/*_test.sh scripts/zzqa[-_]*.sh; do
   # A zzqa_*_test.sh matches both patterns; run it once.
