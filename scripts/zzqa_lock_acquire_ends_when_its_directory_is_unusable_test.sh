@@ -75,16 +75,22 @@ chmod 700 "$root"; rm -rf "$root"; root=
 for what in file directory; do
   root=$(mktemp -d)
   case $what in
-    file) : >"$root/$name.lock" ;;
-    directory) mkdir "$root/$name.lock" ;;
+    file)
+      : >"$root/$name.lock"
+      expected="cannot create the lock directory"
+      ;;
+    directory)
+      mkdir "$root/$name.lock"
+      expected="a directory is at the lock's name"
+      ;;
   esac
   acquire_for "$root" 5 ||
     fail "lock_acquire spun on a $what at $root/$name.lock instead of reporting it"
   cat "$logs/err"
   [ "$code" -ne 0 ] ||
     fail "lock_acquire acquired a lock with a $what at $root/$name.lock"
-  grep -q -- "cannot create the lock directory" "$logs/err" ||
-    fail "a $what at the lock path was not reported as a lock directory that cannot be created"
+  grep -q -- "$expected" "$logs/err" ||
+    fail "a $what at the lock path was not reported with '$expected'"
   grep -q -- "$name.lock" "$logs/err" ||
     fail "lock_acquire exited $code without naming the directory it could not use"
   rm -rf "$root"; root=

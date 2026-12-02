@@ -182,7 +182,7 @@ lock_acquire() {
     # this caller took. -L is tested first so the check never follows a lock's
     # target, which is a PID and not a path this caller means to inspect.
     if [ ! -L "$dir" ] && [ -d "$dir" ]; then
-      echo "lock $dir: cannot create the lock directory" >&2
+      echo "lock $dir: a directory is at the lock's name (likely left by an older version of this script); remove it by hand" >&2
       return 1
     fi
     if ln -s "$$" "$dir" 2>/dev/null; then
@@ -195,8 +195,9 @@ lock_acquire() {
       fi
       if [ ! -L "$dir" ] && [ -d "$dir" ]; then
         # ln wrote inside a directory the name resolved to, so there is nowhere
-        # here to hold the lock.
-        echo "lock $dir: cannot create the lock directory" >&2
+        # here to hold the lock; it is a leftover from the mkdir-based protocol
+        # this file used to have, and only a person can clear it.
+        echo "lock $dir: a directory is at the lock's name (likely left by an older version of this script); remove it by hand" >&2
         return 1
       fi
       # Otherwise this caller's link was moved aside (or its name taken) by a

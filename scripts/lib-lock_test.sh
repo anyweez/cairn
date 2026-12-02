@@ -154,3 +154,26 @@ TMPDIR=$tmp bash -c '
 [ -L "$parked.stale.777" ] && fail "a release left its own link where a takeover had parked it"
 
 echo "ok: a release removes its own link even when a takeover has moved it aside"
+
+# A directory at the lock's name is what a lock left by the mkdir-based version
+# of this library looks like: ln writes *inside* it instead of failing, so the
+# name can never become this caller's lock. The report has to say to remove it,
+# or a person is sent looking for a lock this caller cannot create over.
+leftover=$tmp/$name-leftover.lock
+mkdir "$leftover"
+err=$tmp/leftover.err
+TMPDIR=$tmp bash -c ". '$here/lib-lock.sh'; lock_acquire $name-leftover" >/dev/null 2>"$err" &
+acquirer=$!
+wait_for "$acquirer" 5 || {
+  kill "$acquirer" 2>/dev/null
+  fail "a directory at the lock's name was not reported promptly"
+}
+if wait "$acquirer"; then
+  fail "a directory at the lock's name was taken for a lock"
+fi
+grep -q "remove it by hand" "$err" ||
+  fail "a directory at the lock's name was not reported as one to remove by hand: $(cat "$err")"
+[ -d "$leftover" ] || fail "a directory at the lock's name was removed instead of reported"
+rm -rf "$leftover"
+
+echo "ok: a directory left at the lock's name is reported for a person to remove"
