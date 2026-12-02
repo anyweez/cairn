@@ -137,6 +137,16 @@ VALUES ('mig/a', 'mig', 1,
 	if err := pool.QueryRow(ctx, `SELECT message::text FROM cairn.entries WHERE seq = 1`).Scan(&oldMessage); err != nil {
 		t.Fatal(err)
 	}
+	// An effect the previous release queued, in the outbox's own jsonb column.
+	if _, err := pool.Exec(ctx, `
+INSERT INTO cairn.outbox (stream, seq, idx, kind, effect)
+VALUES ('mig/a', 1, 0, 'mig', '{"b":2,"a":1}')`); err != nil {
+		t.Fatal(err)
+	}
+	var oldEffect string
+	if err := pool.QueryRow(ctx, `SELECT effect::text FROM cairn.outbox WHERE stream = 'mig/a'`).Scan(&oldEffect); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatal(err)
@@ -155,6 +165,13 @@ VALUES ('mig/a', 'mig', 1,
 	}
 	if migratedMessage != oldMessage {
 		t.Fatalf("the migration changed the old entry's text from %s to %s", oldMessage, migratedMessage)
+	}
+	var migratedEffect string
+	if err := pool.QueryRow(ctx, `SELECT effect::text FROM cairn.outbox WHERE stream = 'mig/a'`).Scan(&migratedEffect); err != nil {
+		t.Fatal(err)
+	}
+	if migratedEffect != oldEffect {
+		t.Fatalf("the migration changed the old effect's text from %s to %s", oldEffect, migratedEffect)
 	}
 
 	// Every value column keeps the bytes it is given now, not a jsonb
@@ -190,6 +207,22 @@ VALUES ('mig/b', 'mig', 1, $1, $2, $3, $4, $5)`,
 INSERT INTO cairn.entries (stream, kind, seq, message, refusal, events)
 VALUES ('mig/b', 'mig', 2, '{}', '{}', '[{"type":"mig.event","v":1,"data":{}}]')`); err == nil {
 		t.Fatal("a refusal carrying an event was recorded")
+	}
+
+	// The outbox keeps an effect's bytes too: the column is what a dispatcher
+	// hands to a handler.
+	const effectText = `{"b":2,"a":1}`
+	if _, err := pool.Exec(ctx, `
+INSERT INTO cairn.outbox (stream, seq, idx, kind, effect)
+VALUES ('mig/b', 1, 0, 'mig', $1)`, effectText); err != nil {
+		t.Fatal(err)
+	}
+	var gotEffect string
+	if err := pool.QueryRow(ctx, `SELECT effect::text FROM cairn.outbox WHERE stream = 'mig/b'`).Scan(&gotEffect); err != nil {
+		t.Fatal(err)
+	}
+	if gotEffect != effectText {
+		t.Errorf("the outbox effect returned %s, but was written %s", gotEffect, effectText)
 	}
 }
 
