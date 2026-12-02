@@ -664,6 +664,10 @@ func TestIncompatible(t *testing.T) {
 		{"nested fields reordered beside a key holding the matching bracket", one("o: {a(: int, b): string}"), one("o: {b): string, a(: int}"), ""},
 		{"nested fields reordered behind a nested inner separator", one("o: {x: y: {a: string, b: int}}"), one("o: {x: y: {b: int, a: string}}"), ""},
 		{"nested fields reordered around a key with both omission options", one("o: {a?empty,zero: string, b: int}"), one("o: {b: int, a?empty,zero: string}"), ""},
+		// An entry the parser cannot split is compared as text, not rejected for
+		// being unparseable: an unchanged type with an unmatched bracket in a
+		// JSON name must still pass the base check.
+		{"unchanged nested unmatched key", one("meta: {a(: int, b: int}"), one("meta: {a(: int, b: int}"), ""},
 
 		// A real change below the top level is still a wire change.
 		{"nested field renamed", one("o: {a: string, b: int}"), one("o: {a: string, c: int}"), "changed shape without a version bump"},

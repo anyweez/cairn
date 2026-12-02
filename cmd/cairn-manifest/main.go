@@ -457,86 +457,133 @@ func sameFields(a, b []string) bool {
 // of the text, and it is decided here rather than by making every integer
 // spelling render alike, which would hide a narrowing.
 func compatibleFields(a, b []string) bool {
+	if sameFields(a, b) {
+		return true
+	}
 	a, b = canonicalFields(a), canonicalFields(b)
 	slices.Sort(a)
 	slices.Sort(b)
 	return slices.EqualFunc(a, b, compatibleField)
 }
 
-// compatibleField compares one "name: shape" entry, allowing a wider integer
-// map key at any depth below it.
+// compatibleField compares one canonical "name: shape" entry, allowing a wider
+// integer map key at any depth below it. An entry the shape parser cannot split
+// is compared as text: being unparseable is not by itself a wire change, and
+// the equal case has already been accepted by sameFields.
 func compatibleField(a, b string) bool {
-	aPrefix, aShape, aOK := splitField(a)
-	bPrefix, bShape, bOK := splitField(b)
-	return aOK && bOK && aPrefix == bPrefix && compatibleShape(aShape, bShape)
-}
-
-func splitField(entry string) (prefix, shape string, ok bool) {
-	at, ok := shapeStart(entry)
-	if !ok {
-		return "", "", false
+	aPrefix, aShape, aOK := splitCanonicalField(a)
+	bPrefix, bShape, bOK := splitCanonicalField(b)
+	if !aOK || !bOK {
+		return a == b
 	}
-	return entry[:at], entry[at:], true
+	return aPrefix == bPrefix && compatibleShape(aShape, bShape)
 }
 
-// compatibleShape compares two rendered shapes, allowing an integer map key
-// to widen. A struct is walked member by member, so a JSON field name — which
-// may itself spell "map[...]" — is compared as a name rather than read as a
-// map key. Elsewhere the walk finds each "map[" in step and compares only the
-// key between the brackets; the rest of the shape is compared as text. A key
-// cannot itself contain "map[" because a map is not a comparable key type.
-func compatibleShape(a, b string) bool {
-	for a != b {
-		at := strings.Index(a, "map[")
-		opening := strings.IndexByte(a, '{')
-		if opening >= 0 && (at < 0 || opening < at) {
-			bOpening := strings.IndexByte(b, '{')
-			if bOpening != opening || a[:opening] != b[:opening] {
-				return false
-			}
-			aClose, aOK := matchingClose(a, opening)
-			bClose, bOK := matchingClose(b, bOpening)
-			if !aOK || !bOK {
-				return false
-			}
-			aMembers := splitMembers(a[opening+1 : aClose])
-			bMembers := splitMembers(b[bOpening+1 : bClose])
-			if len(aMembers) != len(bMembers) {
-				return false
-			}
-			for i := range aMembers {
-				if !compatibleField(aMembers[i], bMembers[i]) {
-					return false
-				}
-			}
-			a, b = a[aClose+1:], b[bClose+1:]
+// splitCanonicalField splits a canonical "name: shape" entry at the first ": "
+// whose remainder is a whole shape, the same separator canonicalEntry uses. The
+// name is left exactly as rendered because a JSON name may hold the same
+// punctuation as a shape.
+func splitCanonicalField(entry string) (prefix, shape string, ok bool) {
+	for i := 0; i+2 <= len(entry); i++ {
+		if entry[i] != ':' || entry[i+1] != ' ' {
 			continue
 		}
-		if at < 0 || at > len(b) || !strings.HasPrefix(b[at:], "map[") || a[:at] != b[:at] {
-			return false
+		if shape, ok := canonicalShapeRange(entry, i+2, len(entry)); ok {
+			return entry[:i+2], shape, true
 		}
-		aKey, aRest, aOK := splitMap(a[at:])
-		bKey, bRest, bOK := splitMap(b[at:])
-		if !aOK || !bOK || !compatibleMapKey(aKey, bKey) {
-			return false
-		}
-		a, b = aRest, bRest
 	}
-	return true
+	return "", "", false
 }
 
-// splitMap splits "map[KEY]ELEM" at the bracket closing the key, so a generic
-// key type's own brackets stay part of the key.
-func splitMap(shape string) (key, elem string, ok bool) {
-	open := len("map")
-	if open >= len(shape) || shape[open] != '[' {
+// compatibleShape compares two canonical rendered shapes, allowing an integer
+// map key to widen. It is the comparison counterpart of canonicalShapeRange:
+// both shapes are parsed the same way, so a JSON name is never mistaken for a
+// type, and only the key inside a map[...] may differ and still be compatible.
+func compatibleShape(a, b string) bool {
+	if a == b {
+		return true
+	}
+	switch {
+	case strings.HasPrefix(a, "*") && strings.HasPrefix(b, "*"):
+		return compatibleShape(a[1:], b[1:])
+	case strings.HasPrefix(a, "[]") && strings.HasPrefix(b, "[]"):
+		return compatibleShape(a[2:], b[2:])
+	case strings.HasPrefix(a, "["):
+		aPrefix, aElem, aOK := splitArrayShape(a)
+		bPrefix, bElem, bOK := splitArrayShape(b)
+		return aOK && bOK && aPrefix == bPrefix && compatibleShape(aElem, bElem)
+	case strings.HasPrefix(a, "map["):
+		aKey, aValue, aOK := splitMapShape(a)
+		bKey, bValue, bOK := splitMapShape(b)
+		return aOK && bOK && compatibleMapKey(aKey, bKey) && compatibleShape(aValue, bValue)
+	case strings.HasPrefix(a, "string("):
+		aInner, aOK := unwrapStringShape(a)
+		bInner, bOK := unwrapStringShape(b)
+		return aOK && bOK && compatibleShape(aInner, bInner)
+	case strings.HasPrefix(a, "{") && strings.HasPrefix(b, "{"):
+		if !strings.HasSuffix(a, "}") || !strings.HasSuffix(b, "}") {
+			return false
+		}
+		aMembers, aOK := canonicalMembers(a[1 : len(a)-1])
+		bMembers, bOK := canonicalMembers(b[1 : len(b)-1])
+		if !aOK || !bOK || len(aMembers) != len(bMembers) {
+			return false
+		}
+		for i := range aMembers {
+			if !compatibleField(aMembers[i], bMembers[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// splitArrayShape splits a rendered fixed-size array, "[N]ELEM", at its closing
+// bracket. The length is part of the wire shape, so the caller compares the
+// prefixes as text.
+func splitArrayShape(shape string) (prefix, elem string, ok bool) {
+	i := 1
+	for i < len(shape) && shape[i] >= '0' && shape[i] <= '9' {
+		i++
+	}
+	if i == 1 || i >= len(shape) || shape[i] != ']' {
 		return "", "", false
 	}
-	close, ok := matchingClose(shape, open)
+	elem, ok = canonicalShapeRange(shape, i+1, len(shape))
 	if !ok {
 		return "", "", false
 	}
-	return shape[open+1 : close], shape[close+1:], true
+	return shape[:i+1], elem, true
+}
+
+// splitMapShape splits "map[KEY]ELEM" at the bracket that leaves both a whole
+// key and a whole value, so a generic key type's own brackets stay part of the
+// key.
+func splitMapShape(shape string) (key, value string, ok bool) {
+	if !strings.HasPrefix(shape, "map[") {
+		return "", "", false
+	}
+	for i := len("map["); i < len(shape); i++ {
+		if shape[i] != ']' {
+			continue
+		}
+		key, keyOK := canonicalShapeRange(shape, len("map["), i)
+		value, valueOK := canonicalShapeRange(shape, i+1, len(shape))
+		if keyOK && valueOK {
+			return key, value, true
+		}
+	}
+	return "", "", false
+}
+
+// unwrapStringShape returns the shape inside the renderer's "string(...)"
+// wrapper for a type that writes itself as text.
+func unwrapStringShape(shape string) (inner string, ok bool) {
+	if !strings.HasPrefix(shape, "string(") || !strings.HasSuffix(shape, ")") {
+		return "", false
+	}
+	return canonicalShapeRange(shape, len("string("), len(shape)-1)
 }
 
 // compatibleMapKey reports whether a field keyed by the old type can be read
