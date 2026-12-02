@@ -228,7 +228,9 @@ func TestTheManifestAndTheRuntimeNameEverySumTheSameWay(t *testing.T) {
 		if fromManifest != tc.manifest {
 			t.Errorf("%s: the manifest now records %q, pinned known divergence was %q", tc.name, fromManifest, tc.manifest)
 		}
-		if runtimeSum == fromManifest {
+		// Normalize the module path the way the parity loop does, or the two
+		// sides can never be equal and this guard could never fire.
+		if runtimeSum == strings.ReplaceAll(fromManifest, parityProbePkg, parityHostPkg) {
 			t.Errorf("%s: the two halves agree on %q, so this is no longer a known divergence", tc.name, runtimeSum)
 		}
 	}
