@@ -460,23 +460,46 @@ func compatibleFields(a, b []string) bool {
 	if sameFields(a, b) {
 		return true
 	}
-	a, b = canonicalFields(a), canonicalFields(b)
-	slices.Sort(a)
-	slices.Sort(b)
-	return slices.EqualFunc(a, b, compatibleField)
+	return compatibleFieldList(canonicalFields(a), canonicalFields(b))
 }
 
-// compatibleField compares one canonical "name: shape" entry, allowing a wider
-// integer map key at any depth below it. An entry the shape parser cannot split
-// is compared as text: being unparseable is not by itself a wire change, and
-// the equal case has already been accepted by sameFields.
-func compatibleField(a, b string) bool {
-	aPrefix, aShape, aOK := splitCanonicalField(a)
-	bPrefix, bShape, bOK := splitCanonicalField(b)
-	if !aOK || !bOK {
-		return a == b
+// compatibleFieldList compares two canonical field lists by name rather than by
+// position. Widening a map key changes an entry's text, which can move it past
+// a sibling whose name sorts between the two spellings, so sorting both lists
+// by text could pair one field with another. A field's name is unique in the
+// object it encodes, so each old entry is matched with the new entry that has
+// the same prefix. An entry the parser cannot split is matched only by its full
+// text.
+func compatibleFieldList(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	return aPrefix == bPrefix && compatibleShape(aShape, bShape)
+	used := make([]bool, len(b))
+	for _, ae := range a {
+		aPrefix, aShape, aOK := splitCanonicalField(ae)
+		matched := false
+		for j, be := range b {
+			if used[j] {
+				continue
+			}
+			if !aOK {
+				if ae == be {
+					used[j], matched = true, true
+					break
+				}
+				continue
+			}
+			bPrefix, bShape, bOK := splitCanonicalField(be)
+			if bOK && aPrefix == bPrefix && compatibleShape(aShape, bShape) {
+				used[j], matched = true, true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 // splitCanonicalField splits a canonical "name: shape" entry at the first ": "
@@ -526,15 +549,10 @@ func compatibleShape(a, b string) bool {
 		}
 		aMembers, aOK := canonicalMembers(a[1 : len(a)-1])
 		bMembers, bOK := canonicalMembers(b[1 : len(b)-1])
-		if !aOK || !bOK || len(aMembers) != len(bMembers) {
+		if !aOK || !bOK {
 			return false
 		}
-		for i := range aMembers {
-			if !compatibleField(aMembers[i], bMembers[i]) {
-				return false
-			}
-		}
-		return true
+		return compatibleFieldList(aMembers, bMembers)
 	}
 	return false
 }

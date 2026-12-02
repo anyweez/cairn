@@ -646,6 +646,11 @@ func TestIncompatible(t *testing.T) {
 		// and renaming it changes the stored object's keys.
 		{"JSON field name that looks like a map key", one("o: {map[int]: int}"), one("o: {map[int64]: int}"), "changed shape without a version bump"},
 		{"JSON field name with a map-key prefix", one("o: {map[int]x: int}"), one("o: {map[int64]x: int}"), "changed shape without a version bump"},
+		// Widening changes an entry's text, so pairing fields by that text could
+		// pair a widened field with a different sibling whose name sorts between
+		// the two spellings. Fields are paired by name instead.
+		{"integer key widened beside a name that sorts between the spellings", one("m: map[int]int", "m: map[int8]: int"), one("m: map[int64]int", "m: map[int8]: int"), ""},
+		{"nested integer key widened beside a name that sorts between the spellings", one("o: {m: map[int]int, m: map[int8]: int}"), one("o: {m: map[int64]int, m: map[int8]: int}"), ""},
 		// The comma in a function signature does not separate fields.
 		{"nested fields reordered beside a function signature", one("o: {f: func(int, string) error, a: string}"), one("o: {a: string, f: func(int, string) error}"), ""},
 
