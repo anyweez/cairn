@@ -8,7 +8,6 @@ package main
 
 import (
 	"encoding/json"
-	"slices"
 	"testing"
 )
 
@@ -46,12 +45,6 @@ func TestQAAnOmitzeroTypesIsZeroMethodIsPartOfTheStoredShape(t *testing.T) {
 	declared := loadDeclaredTypes(t)
 	beforeFields := fields(declared.get(t, "qaIsZeroBefore"))
 	afterFields := fields(declared.get(t, "qaIsZeroAfter"))
-	if !slices.Equal(beforeFields, afterFields) {
-		// Once the manifest records the IsZero behaviour, the wire change is
-		// visible and -base rejects it.
-		return
-	}
-
 	old := &Manifest{Codecs: []Codec{{
 		Sum:     "example.com/qaIsZero.Event",
 		Name:    "qaIsZero.changed",
@@ -64,7 +57,11 @@ func TestQAAnOmitzeroTypesIsZeroMethodIsPartOfTheStoredShape(t *testing.T) {
 		Version: 1,
 		Fields:  afterFields,
 	}}}
+	// The promise: adding the method changes what is stored, and -base rejects
+	// it at the unchanged version. Checking Incompatible rather than only the
+	// rendering keeps a comparison that stopped reading the marker from passing
+	// this test.
 	if problems := Incompatible(old, now); len(problems) == 0 {
-		t.Fatalf("adding IsZero to the omitzero field's type changed the stored JSON from %s to %s, but the manifest renders both as %q and Incompatible reports no change", before, after, beforeFields)
+		t.Fatalf("adding IsZero to the omitzero field's type changed the stored JSON from %s to %s, but the manifest renders the field as %q before and %q after and Incompatible reports no change", before, after, beforeFields, afterFields)
 	}
 }
