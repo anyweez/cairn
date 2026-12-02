@@ -11,17 +11,18 @@ import (
 	"github.com/anyweez/cairn/ledger/ledgertest"
 )
 
-// A result is stored in cairn.entries.result, a jsonb column, and an
-// idempotent retry decodes it back out. jsonb does not keep the bytes
-// json.Marshal wrote: Postgres parses the JSON and re-serialises it, which
-// reorders object keys and normalises numbers. So a result carrying an opaque
-// JSON payload, a json.Number or a negative zero is answered one way the first
-// time and another way on every retry.
+// A result is stored in cairn.entries.result and an idempotent retry decodes
+// it back out. The column was jsonb, which does not keep the bytes json.Marshal
+// wrote: Postgres parsed the JSON and re-serialised it, reordering object keys
+// and normalising numbers, so a result carrying an opaque JSON payload, a
+// json.Number or a negative zero was answered one way the first time and
+// another way on every retry. Migration 4 stores the column as json; this pins
+// that a retry still gets the first call's own bytes.
 //
-// Handled.Result promises the opposite: "the first call, the stored entry and
-// every idempotent retry all return this same value, even when R does not
-// survive a JSON round trip unchanged." It survives the Go round trip; it does
-// not survive the column the entry is written to.
+// Handled.Result promises the opposite of what jsonb did: "the first call, the
+// stored entry and every idempotent retry all return this same value, even when
+// R does not survive a JSON round trip unchanged." It survives the Go round
+// trip, and the column now keeps those bytes too.
 type qaJSON struct {
 	Raw json.RawMessage `json:"raw"`
 	Num json.Number     `json:"num"`

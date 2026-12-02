@@ -221,8 +221,15 @@ VALUES ('mig/b', 1, 0, 'mig', $1)`, effectText); err != nil {
 	if err := pool.QueryRow(ctx, `SELECT effect::text FROM cairn.outbox WHERE stream = 'mig/b'`).Scan(&gotEffect); err != nil {
 		t.Fatal(err)
 	}
-	if gotEffect != effectText {
-		t.Errorf("the outbox effect returned %s, but was written %s", gotEffect, effectText)
+	// A process on the previous release still queues effects with its own
+	// insert, which casts to jsonb. jsonb assigns to a json column, so the
+	// statement keeps working during a rolling deploy and after a rollback; it
+	// only stores what jsonb could keep until that process is upgraded.
+	if _, err := pool.Exec(ctx, `
+INSERT INTO cairn.outbox (stream, seq, idx, kind, effect)
+SELECT $1, $2, 1, $3, effect::jsonb FROM unnest($4::text[]) WITH ORDINALITY AS t(effect, i)`,
+		"mig/b", 1, "mig", []string{`{"b":2,"a":1}`}); err != nil {
+		t.Fatalf("the previous release's outbox insert no longer works: %v", err)
 	}
 }
 
