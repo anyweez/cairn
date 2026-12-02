@@ -129,4 +129,12 @@ func TestALostCommitPositionDoesNotKeepTheBodyItReplaced(t *testing.T) {
 			"the ref %q that the ledger's history names: a row whose commit response was lost was never "+
 			"stamped with the entry that recorded it, so release treated it as a later version of the slot", text, ref)
 	}
+
+	// The words are gone, and the ledger's history still verifies: the entry
+	// names refs, not text.
+	divergences, err := svc.Register.VerifyAll(ctx)
+	must(t, err)
+	if len(divergences) != 0 {
+		t.Fatalf("divergences after erasure: %v", divergences)
+	}
 }

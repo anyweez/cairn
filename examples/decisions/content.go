@@ -58,8 +58,10 @@ type rowOwner struct {
 }
 
 // after reports whether o replaced p: the ledger recorded o after it recorded
-// p, so p is not the row a decision's state names. A row whose entry is not
-// known yet is ordered by when it was stored, which is all that is known of it.
+// p, so p is not the row a decision's state names. A row whose request recorded
+// nothing — one written straight through PutFor, or one whose entry could not
+// be learned — is ordered by when it was stored, which is all that is known of
+// it.
 func (o rowOwner) after(p rowOwner) bool {
 	if o.recorded > 0 && p.recorded > 0 {
 		return o.recorded > p.recorded
@@ -167,9 +169,9 @@ func (c *Content) Delete(refs ...Ref) {
 // one a decision's current state names: the shell stores a request's text
 // before the ledger records the message that names it, so two requests for one
 // slot can store in one order and be recorded in the other. The shell calls
-// this with the entry Handle returned, once the message is recorded; a row it
-// never reaches — a request refused or whose outcome is unknown — keeps the
-// order it was stored in.
+// this with the entry the ledger recorded, including one it had to ask for
+// again after a lost COMMIT response; a row no entry names keeps the order it
+// was stored in.
 func (c *Content) recorded(entry int64, refs ...Ref) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
