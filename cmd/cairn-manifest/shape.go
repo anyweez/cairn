@@ -23,6 +23,16 @@ import (
 // equal for every field that has not changed. A name that itself contains "?"
 // is escaped by doubling it, so a literal "?" never starts the marker.
 //
+// An omitzero field whose type has an IsZero() bool method is marked
+// "a?zero,iszero", or "a?empty,zero,iszero" with both options, because the
+// method decides omission before reflect.Value.IsZero does: adding or removing
+// it changes what encoding/json writes for the same value while the tag stays
+// the same. What the method returns is not part of the render, so editing its
+// body leaves the shape equal. A manifest written before the method was
+// recorded has no marker for it, so -base reports such a field once as
+// reshaped at the same version: the render cannot tell a type that lost the
+// method from one whose manifest predates it.
+//
 // codec.Encode marshals the registered value itself, which is not
 // addressable, so a marshaler with a pointer receiver on that type is not
 // used and its fields are what is stored.
@@ -170,6 +180,35 @@ func (s *shaper) opaque(t types.Type, addr bool) bool {
 		}
 	}
 	return false
+}
+
+// isZeroer reports whether t makes encoding/json's omitzero use an IsZero
+// method rather than reflect.Value.IsZero. The method may be declared on t or
+// on its pointer type: encoding/json boxes an unaddressable value to call a
+// pointer-receiver IsZero, so whether the field is written addressably does not
+// decide it. The signature must be the one encoding/json's isZeroer interface
+// requires, or the method is not consulted and the fields are written as
+// reflect sees them.
+func isZeroer(t types.Type) bool {
+	t = types.Unalias(t)
+	for _, typ := range []types.Type{t, types.NewPointer(t)} {
+		obj, _, _ := types.LookupFieldOrMethod(typ, false, nil, "IsZero")
+		fn, ok := obj.(*types.Func)
+		if !ok {
+			continue
+		}
+		if sig, ok := fn.Type().(*types.Signature); ok && isIsZeroSignature(sig) {
+			return true
+		}
+	}
+	return false
+}
+
+// isIsZeroSignature reports whether sig satisfies encoding/json's isZeroer:
+// no parameters and exactly one bool result.
+func isIsZeroSignature(sig *types.Signature) bool {
+	return sig.Params().Len() == 0 && sig.Results().Len() == 1 &&
+		types.Identical(sig.Results().At(0).Type(), types.Typ[types.Bool])
 }
 
 // isMarshalerSignature reports whether sig satisfies json.Marshaler or
@@ -324,6 +363,14 @@ func (s *shaper) structFields(t types.Type, addr bool) []string {
 					entry += "?zero"
 				case empty:
 					entry += "?"
+				}
+				if zero && isZeroer(f.Type()) {
+					// encoding/json asks the field type for IsZero before
+					// falling back to reflect.Value.IsZero, so whether the
+					// method exists is part of the wire format: adding or
+					// removing it changes what is written for the same value
+					// while the tag stays the same.
+					entry += ",iszero"
 				}
 				shape := s.shape(f.Type(), q.addr)
 				// encoding/json only wraps a value in a string when the

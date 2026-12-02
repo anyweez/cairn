@@ -66,8 +66,10 @@ type Codec struct {
 	// Fields is the JSON shape of the type: one "name: shape" per field, with
 	// the field's omission options after the name: "?" for omitempty, "?zero"
 	// for omitzero, and "?empty,zero" for both, since the three rules omit
-	// different values. A literal "?" in the name is doubled so it can't be
-	// read as that marker.
+	// different values. An omitzero field whose type has an IsZero() bool
+	// method adds ",iszero", because that method decides omission before
+	// reflect.Value.IsZero does. A literal "?" in the name is doubled so it
+	// can't be read as that marker.
 	Fields []string `yaml:"fields"`
 }
 
