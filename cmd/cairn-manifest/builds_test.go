@@ -458,11 +458,122 @@ var AliasRule = Alias{ID: "T2", Kind: spec.Can, Status: spec.Proposed, Statement
 	}
 }
 
+// An alias is package-scoped: a rule written through one declared in another
+// file is still a rule, and the extractor records it from any build that reads
+// both. A constrained file that writes a rule through a sibling's alias, or
+// through an alias of that alias, is therefore refused like the direct form, on
+// every host.
+func TestARuleThroughAnAliasInAnotherFileIsRefused(t *testing.T) {
+	dir := writeModule(t, `module example.com/faralias
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"events.go": `package faralias
+
+import "github.com/anyweez/cairn/spec"
+
+type Rule2 = spec.Rule
+
+type Rule3 = Rule2
+
+var CommonRule = spec.Rule{ID: "C1", Kind: spec.Can, Status: spec.Proposed, Statement: "Every build has this one."}
+`,
+		"rule_linux.go": `//go:build linux
+
+package faralias
+
+import "github.com/anyweez/cairn/spec"
+
+var LinuxRule = Rule2{ID: "L1", Kind: spec.Never, Status: spec.Established, Statement: "Written through another file's alias."}
+
+var ChainedRule = Rule3{ID: "L2", Kind: spec.Never, Status: spec.Established, Statement: "Through an alias of an alias."}
+`,
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: a rule in a constrained file was recorded as the module's spec", goos)
+		}
+		for _, want := range []string{
+			"rule_linux.go: //go:build linux", "declares rule LinuxRule", "declares rule ChainedRule",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+}
+
+// A file this build does not read need not be a file with a build constraint:
+// a cgo file is left out when cgo is off, and a host that reads it writes a
+// spec this one would not. The refusal names the file and the declaration
+// rather than writing a manifest that states less than the module declares.
+func TestASpecInAFileThisBuildDidNotReadIsRefused(t *testing.T) {
+	dir := writeModule(t, `module example.com/unread
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"events.go": `package unread
+
+import "github.com/anyweez/cairn/spec"
+
+var CommonRule = spec.Rule{ID: "C1", Kind: spec.Can, Status: spec.Proposed, Statement: "Declared in ordinary Go."}
+`,
+		"native.go": `package unread
+
+/*
+#include <stdlib.h>
+*/
+import "C"
+
+import "github.com/anyweez/cairn/spec"
+
+var NativeRule = spec.Rule{ID: "N1", Kind: spec.Never, Status: spec.Established, Statement: "Declared beside a cgo preamble."}
+`,
+	})
+
+	// The premise is that this host can read the cgo file at all: with cgo on
+	// the load reads it through cmd/cgo's generated copy. A host with no cgo
+	// toolchain skips rather than reading a refusal it did not cause.
+	m, err := Extract(dir, "./...")
+	if err != nil {
+		t.Skipf("this host cannot read a cgo package: %v", err)
+	}
+	if !slices.Contains(ruleIDs(m), "N1") {
+		t.Skipf("this host does not read the cgo file: %v", ruleIDs(m))
+	}
+
+	t.Setenv("CGO_ENABLED", "0")
+	_, err = Extract(dir, "./...")
+	if err == nil {
+		t.Fatal("a rule in a file this build did not read was silently left out of the manifest")
+	}
+	for _, want := range []string{"native.go", "absent from this build", "declares rule NativeRule"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not name %q: %v", want, err)
+		}
+	}
+}
+
 // A cgo file is read through cmd/cgo's generated copy of it, so it needs no
 // second read even when it is the only file in its package and declares
-// nothing the manifest lists. A host whose environment has cgo off reads no
-// such file at all, and the manifest is the module's rather than the host's, so
-// the build that reads the file has cgo on however the tool was started.
+// nothing the manifest lists. A host with cgo off reads no such file at all,
+// and it declares nothing the manifest records, so no manifest differs by it.
 func TestACgoFileInItsOwnPackageIsReadWithCgoOff(t *testing.T) {
 	dir := writeModule(t, `module example.com/ownpackage
 

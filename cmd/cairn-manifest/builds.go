@@ -41,22 +41,62 @@ import (
 // file that declares nothing the manifest records is ordinary platform code and
 // is not refused.
 func (x *extractor) refuseConstrainedSpec(dir string, patterns []string) {
-	for _, path := range x.specFiles(dir, patterns) {
-		if fileBuild(path) == "" {
-			continue
-		}
-		constraint := buildConstraint(path)
+	files := x.specFiles(dir, patterns)
+	// An alias is package-scoped, so a rule or table a constrained file writes
+	// through one declared in a file this build reads is only readable once
+	// the package's aliases are known. Every file is parsed first for that.
+	trees := make(map[string]*ast.File, len(files))
+	parseErrs := make(map[string]error, len(files))
+	aliases := map[string]map[string]typeAlias{}
+	for _, path := range files {
 		f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
 		if err != nil {
-			x.errs = append(x.errs, fmt.Sprintf("%s: %s: cannot be read, so whether it declares a rule, table or stored shape cannot be told: %v", x.rel(path), constraint, err))
+			parseErrs[path] = err
 			continue
 		}
-		items := x.constrainedItems(f, x.packagePathOf(filepath.Dir(path)), strings.HasSuffix(path, "_test.go"))
+		trees[path] = f
+		key := packageKey(path, f)
+		if aliases[key] == nil {
+			aliases[key] = map[string]typeAlias{}
+		}
+		for name, alias := range fileAliases(f, localImports(f)) {
+			aliases[key][name] = alias
+		}
+	}
+	for _, path := range files {
+		constraint := buildConstraint(path)
+		if fileBuild(path) == "" {
+			if x.seen[path] {
+				continue
+			}
+			// The file states no build constraint of its own, so this build left
+			// it out for a reason the file does not carry -- cgo is off, say. A
+			// host that reads it writes a spec this one would not, so the
+			// difference is an error rather than a shorter manifest.
+			constraint = "absent from this build for a reason the file does not state"
+		}
+		f := trees[path]
+		if f == nil {
+			x.errs = append(x.errs, fmt.Sprintf("%s: %s: cannot be read, so whether it declares a rule, table or stored shape cannot be told: %v", x.rel(path), constraint, parseErrs[path]))
+			continue
+		}
+		items := x.constrainedItems(f, x.packagePathOf(filepath.Dir(path)), strings.HasSuffix(path, "_test.go"), aliases[packageKey(path, f)])
 		slices.Sort(items)
 		for _, item := range slices.Compact(items) {
 			x.errs = append(x.errs, fmt.Sprintf("%s: %s: %s", x.rel(path), constraint, item))
 		}
 	}
+}
+
+// packageKey names the package a file is part of: the directory, because a
+// package is one directory's files, and the package clause, because a
+// directory can hold a second package no build includes.
+func packageKey(path string, f *ast.File) string {
+	name := ""
+	if f.Name != nil {
+		name = f.Name.Name
+	}
+	return filepath.Dir(path) + " " + name
 }
 
 // specFiles lists the Go files the manifest's spec could be declared in: those
@@ -109,9 +149,8 @@ func (x *extractor) packagePathOf(dir string) string {
 // the error that refuses it should name it. A test file is scanned for rules and
 // tables only: the manifest records those from tests too, while a test's types,
 // codecs and methods are not the module's spec.
-func (x *extractor) constrainedItems(f *ast.File, pkg string, test bool) []string {
+func (x *extractor) constrainedItems(f *ast.File, pkg string, test bool, aliases map[string]typeAlias) []string {
 	local := localImports(f)
-	aliases := localAliases(f, local)
 	var items []string
 	for _, decl := range f.Decls {
 		switch d := decl.(type) {
@@ -156,7 +195,7 @@ func (x *extractor) constItems(d *ast.GenDecl, pkg string) []string {
 }
 
 // varItems names the rules and tables d declares.
-func (x *extractor) varItems(d *ast.GenDecl, local, aliases map[string]string, pkg string) []string {
+func (x *extractor) varItems(d *ast.GenDecl, local map[string]string, aliases map[string]typeAlias, pkg string) []string {
 	var items []string
 	for _, spec := range d.Specs {
 		vs, ok := spec.(*ast.ValueSpec)
@@ -284,7 +323,7 @@ func namedExpr(e ast.Expr, local map[string]string, pkg, name string) bool {
 
 // valueKind names what a package-level var's value declares: "rule" for a
 // spec.Rule literal, "table" for a direct fsm.New call.
-func valueKind(e ast.Expr, local, aliases map[string]string) string {
+func valueKind(e ast.Expr, local map[string]string, aliases map[string]typeAlias) string {
 	switch v := e.(type) {
 	case *ast.CompositeLit:
 		return specKind(v.Type, local, aliases)
@@ -297,33 +336,35 @@ func valueKind(e ast.Expr, local, aliases map[string]string) string {
 }
 
 // specKind names the spec declaration a type expression denotes: "rule" and
-// "table" for spec.Rule and fsm.Table, written directly or through an alias the
-// file declares.
-func specKind(e ast.Expr, local, aliases map[string]string) string {
+// "table" for spec.Rule and fsm.Table, written directly or through an alias.
+func specKind(e ast.Expr, local map[string]string, aliases map[string]typeAlias) string {
 	switch {
 	case namedExpr(e, local, specPath, "Rule"):
 		return "rule"
 	case namedExpr(e, local, fsmPath, "Table"):
 		return "table"
 	}
-	return aliasesOf(e, aliases)
-}
-
-// aliasesOf names what e denotes when it is one of the file's aliases of
-// spec.Rule or fsm.Table.
-func aliasesOf(e ast.Expr, aliases map[string]string) string {
 	if id, ok := e.(*ast.Ident); ok {
-		return aliases[id.Name]
+		return aliasKind(id.Name, aliases)
 	}
 	return ""
 }
 
-// localAliases names the file's aliases of spec.Rule and fsm.Table. An alias
+// typeAlias is one package-level `type X = ...`, with the imports of the file
+// that declares it so a qualified type written there can be read from any file
+// of its package.
+
+type typeAlias struct {
+	expr  ast.Expr
+	local map[string]string
+}
+
+// fileAliases maps the type aliases f declares to what they name. An alias
 // keeps the type it denotes -- types.Unalias sees spec.Rule -- so a rule or a
 // table written through one is recorded by the extractor and must be refused
 // here like the direct form.
-func localAliases(f *ast.File, local map[string]string) map[string]string {
-	aliases := map[string]string{}
+func fileAliases(f *ast.File, local map[string]string) map[string]typeAlias {
+	aliases := map[string]typeAlias{}
 	for _, decl := range f.Decls {
 		gen, ok := decl.(*ast.GenDecl)
 		if !ok || gen.Tok != token.TYPE {
@@ -334,12 +375,32 @@ func localAliases(f *ast.File, local map[string]string) map[string]string {
 			if !ok || ts.Assign == token.NoPos {
 				continue
 			}
-			if kind := specKind(ts.Type, local, nil); kind != "" {
-				aliases[ts.Name.Name] = kind
-			}
+			aliases[ts.Name.Name] = typeAlias{expr: ts.Type, local: local}
 		}
 	}
 	return aliases
+}
+
+// aliasKind names what a package-level alias denotes, following a chain of
+// aliases through the files that declare it.
+func aliasKind(name string, aliases map[string]typeAlias) string {
+	seen := map[string]bool{}
+	for !seen[name] {
+		seen[name] = true
+		a, ok := aliases[name]
+		if !ok {
+			return ""
+		}
+		if kind := specKind(a.expr, a.local, nil); kind != "" {
+			return kind
+		}
+		id, ok := a.expr.(*ast.Ident)
+		if !ok {
+			return ""
+		}
+		name = id.Name
+	}
+	return ""
 }
 
 // upcastCall reports whether e registers an upcaster: a call to a method named
