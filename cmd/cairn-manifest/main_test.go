@@ -624,6 +624,28 @@ func TestIncompatible(t *testing.T) {
 		{"nested fields reordered in a slice element", one("o: []{a: string, b: int}"), one("o: []{b: int, a: string}"), ""},
 		{"nested fields reordered in a map value", one("o: map[string]{a: string, b: int}"), one("o: map[string]{b: int, a: string}"), ""},
 		{"nested fields reordered inside an anonymous struct", one("o: []{i: {a: string, b: int}, j: int}"), one("o: []{i: {b: int, a: string}, j: int}"), ""},
+		// encoding/json writes an integer map key as its decimal form, so an
+		// old key type's whole domain fitting the new one is not a wire change.
+		{"integer map key widened", one("m: map[int]int"), one("m: map[int64]int"), ""},
+		{"integer map key widened from int32", one("m: map[int32]int"), one("m: map[int64]int"), ""},
+		{"unsigned map key widened", one("m: map[uint]int"), one("m: map[uint64]int"), ""},
+		{"nested integer map key widened", one("o: {m: map[int32]int}"), one("o: {m: map[int64]int}"), ""},
+		// The other direction makes a stored key undecodable, so it stays a
+		// wire change: a narrower integer domain, a signed key read as unsigned,
+		// and a key type that gains or loses its own text encoding.
+		{"integer map key narrowed", one("m: map[int64]int"), one("m: map[int32]int"), "changed shape without a version bump"},
+		{"integer map key narrowed to int", one("m: map[int64]int"), one("m: map[int]int"), "changed shape without a version bump"},
+		{"unsigned map key narrowed", one("m: map[uint64]int"), one("m: map[uint]int"), "changed shape without a version bump"},
+		{"signed map key made unsigned", one("m: map[int]int"), one("m: map[uint]int"), "changed shape without a version bump"},
+		{"unsigned map key made signed", one("m: map[uint64]int"), one("m: map[int64]int"), "changed shape without a version bump"},
+		{"integer map key given a marshaler", one("m: map[int]int"), one("m: map[x.Key]int"), "changed shape without a version bump"},
+		{"map key loses its marshaler", one("m: map[x.Key]int"), one("m: map[int]int"), "changed shape without a version bump"},
+		{"string map key made integer", one("m: map[string]int"), one("m: map[int]int"), "changed shape without a version bump"},
+		{"integer map key made string", one("m: map[int]int"), one("m: map[string]int"), "changed shape without a version bump"},
+		// A JSON name is not a type: a field may legally be called "map[int]",
+		// and renaming it changes the stored object's keys.
+		{"JSON field name that looks like a map key", one("o: {map[int]: int}"), one("o: {map[int64]: int}"), "changed shape without a version bump"},
+		{"JSON field name with a map-key prefix", one("o: {map[int]x: int}"), one("o: {map[int64]x: int}"), "changed shape without a version bump"},
 		// The comma in a function signature does not separate fields.
 		{"nested fields reordered beside a function signature", one("o: {f: func(int, string) error, a: string}"), one("o: {a: string, f: func(int, string) error}"), ""},
 

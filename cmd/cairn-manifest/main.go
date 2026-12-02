@@ -269,7 +269,7 @@ func Incompatible(old, m *Manifest) []string {
 		case c.Version < was.Version:
 			problems = append(problems, fmt.Sprintf("%s went back from version %d to %d", c.Name, was.Version, c.Version))
 			continue
-		case c.Version == was.Version && !sameFields(c.Fields, was.Fields):
+		case c.Version == was.Version && !compatibleFields(was.Fields, c.Fields):
 			problems = append(problems, fmt.Sprintf("%s changed shape without a version bump (still version %d)", c.Name, c.Version))
 		}
 		// A build that no longer registers the codec cannot decode the entries
@@ -445,6 +445,149 @@ func sameFields(a, b []string) bool {
 	slices.Sort(a)
 	slices.Sort(b)
 	return slices.Equal(a, b)
+}
+
+// compatibleFields is sameFields for a manifest compared with an earlier one:
+// it also accepts an integer map key widened to a type that can decode every
+// key the old one could write. encoding/json writes an integer key as its
+// decimal form, so map[int]int and map[int64]int store the same object and an
+// entry read through the narrower key decodes unchanged through the wider one.
+// The render keeps the key's Go type, because that type is the domain of keys
+// the field can read; the compatibility is a property of the two domains, not
+// of the text, and it is decided here rather than by making every integer
+// spelling render alike, which would hide a narrowing.
+func compatibleFields(a, b []string) bool {
+	a, b = canonicalFields(a), canonicalFields(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.EqualFunc(a, b, compatibleField)
+}
+
+// compatibleField compares one "name: shape" entry, allowing a wider integer
+// map key at any depth below it.
+func compatibleField(a, b string) bool {
+	aPrefix, aShape, aOK := splitField(a)
+	bPrefix, bShape, bOK := splitField(b)
+	return aOK && bOK && aPrefix == bPrefix && compatibleShape(aShape, bShape)
+}
+
+func splitField(entry string) (prefix, shape string, ok bool) {
+	at, ok := shapeStart(entry)
+	if !ok {
+		return "", "", false
+	}
+	return entry[:at], entry[at:], true
+}
+
+// compatibleShape compares two rendered shapes, allowing an integer map key
+// to widen. A struct is walked member by member, so a JSON field name — which
+// may itself spell "map[...]" — is compared as a name rather than read as a
+// map key. Elsewhere the walk finds each "map[" in step and compares only the
+// key between the brackets; the rest of the shape is compared as text. A key
+// cannot itself contain "map[" because a map is not a comparable key type.
+func compatibleShape(a, b string) bool {
+	for a != b {
+		at := strings.Index(a, "map[")
+		opening := strings.IndexByte(a, '{')
+		if opening >= 0 && (at < 0 || opening < at) {
+			bOpening := strings.IndexByte(b, '{')
+			if bOpening != opening || a[:opening] != b[:opening] {
+				return false
+			}
+			aClose, aOK := matchingClose(a, opening)
+			bClose, bOK := matchingClose(b, bOpening)
+			if !aOK || !bOK {
+				return false
+			}
+			aMembers := splitMembers(a[opening+1 : aClose])
+			bMembers := splitMembers(b[bOpening+1 : bClose])
+			if len(aMembers) != len(bMembers) {
+				return false
+			}
+			for i := range aMembers {
+				if !compatibleField(aMembers[i], bMembers[i]) {
+					return false
+				}
+			}
+			a, b = a[aClose+1:], b[bClose+1:]
+			continue
+		}
+		if at < 0 || at > len(b) || !strings.HasPrefix(b[at:], "map[") || a[:at] != b[:at] {
+			return false
+		}
+		aKey, aRest, aOK := splitMap(a[at:])
+		bKey, bRest, bOK := splitMap(b[at:])
+		if !aOK || !bOK || !compatibleMapKey(aKey, bKey) {
+			return false
+		}
+		a, b = aRest, bRest
+	}
+	return true
+}
+
+// splitMap splits "map[KEY]ELEM" at the bracket closing the key, so a generic
+// key type's own brackets stay part of the key.
+func splitMap(shape string) (key, elem string, ok bool) {
+	open := len("map")
+	if open >= len(shape) || shape[open] != '[' {
+		return "", "", false
+	}
+	close, ok := matchingClose(shape, open)
+	if !ok {
+		return "", "", false
+	}
+	return shape[open+1 : close], shape[close+1:], true
+}
+
+// compatibleMapKey reports whether a field keyed by the old type can be read
+// through the new one. A string-kind key has already been rendered as "string"
+// whatever its Go type, and a key that marshals itself keeps its type name, so
+// only the plain integer domains are related here. Widening holds when the old
+// domain fits the new one and the signedness is the same: a stored "-1" no
+// longer decodes into an unsigned key, and a stored key beyond int64 no longer
+// decodes into a signed one. int and uint are at least 32 bits and may be 64,
+// so as a source their domain is 64 bits and as a destination they only
+// guarantee 32; that is what makes int -> int64 safe and int64 -> int not.
+func compatibleMapKey(a, b string) bool {
+	if a == b {
+		return true
+	}
+	aDomain, aOK := integerKeyDomain(a)
+	bDomain, bOK := integerKeyDomain(b)
+	return aOK && bOK && aDomain.signed == bDomain.signed && aDomain.max <= bDomain.min
+}
+
+type keyDomain struct {
+	signed   bool
+	min, max int // bits guaranteed when read, and needed when written
+}
+
+func integerKeyDomain(key string) (keyDomain, bool) {
+	signed := func(min, max int) (keyDomain, bool) { return keyDomain{signed: true, min: min, max: max}, true }
+	unsigned := func(min, max int) (keyDomain, bool) { return keyDomain{min: min, max: max}, true }
+	switch key {
+	case "int":
+		return signed(32, 64)
+	case "int8":
+		return signed(8, 8)
+	case "int16":
+		return signed(16, 16)
+	case "int32", "rune":
+		return signed(32, 32)
+	case "int64":
+		return signed(64, 64)
+	case "uint", "uintptr":
+		return unsigned(32, 64)
+	case "uint8", "byte":
+		return unsigned(8, 8)
+	case "uint16":
+		return unsigned(16, 16)
+	case "uint32":
+		return unsigned(32, 32)
+	case "uint64":
+		return unsigned(64, 64)
+	}
+	return keyDomain{}, false
 }
 
 // canonicalFields sorts the members of every struct in each rendered shape, so

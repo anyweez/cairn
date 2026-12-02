@@ -126,6 +126,12 @@ func (s *shaper) shape(t types.Type, addr bool) string {
 		// still writes plain strings. Render the key as the kind it writes,
 		// not as the key type's name, or a change to the key type looks
 		// like a wire break that never happens.
+		//
+		// An integer key is left as its Go type because that names the
+		// domain of keys the field can read. The decimal text both types
+		// write does not say whether the old domain fits the new one, so
+		// -base decides that from the two types (compatibleMapKey);
+		// rendering every integer spelling alike would hide a narrowing.
 		key := s.shape(u.Key(), false)
 		if b, ok := types.Unalias(u.Key()).Underlying().(*types.Basic); ok && b.Kind() == types.String {
 			key = "string"
