@@ -320,9 +320,9 @@ func (x *extractor) extract(pkgs []*packages.Package) {
 // through the copies cmd/cgo generates into the build cache, and those copies
 // are the only syntax trees the load has: each copy's line directives name the
 // file it was generated from. Naming the copy instead would leave the source
-// looking unread to the module walk, and readInBuild cannot read it -- a file
-// importing "C" is not something go/packages can type-check from its original
-// text. A generated file that names no source in the package -- cgo's own
+// looking unread to the module walk, and go/packages cannot type-check a file
+// importing "C" from its original text, so the copy is the only tree there is.
+// A generated file that names no source in the package -- cgo's own
 // _cgo_gotypes.go -- keeps its generated name, since it is not a module file
 // the walk looks for.
 func sourceFile(p *packages.Package, f *ast.File) string {
