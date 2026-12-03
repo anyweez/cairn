@@ -9,33 +9,28 @@
 // including tests. Codecs are codec.Register calls outside test files, since
 // only production code writes to the ledger.
 //
-// The manifest does not depend on the host's platform: a file a build
-// constraint excludes is read in a build that includes it, and a file no build
-// includes is an error naming the file and the constraint. A stored type whose
-// shape resolves through a type declared once per platform has two shapes and
-// no build to say which one is recorded, so it is an error naming the type and
-// the declarations. A file that shares
-// no build with the package beside it -- a generator behind //go:build ignore,
-// a tools file in a package of its own -- is read with that package hidden,
-// since the go command never builds the two together. A file that build reads
-// but that does not type-check under it is an error carrying the loader's
-// message naming the file, not a shape read from partial type information. The
-// search tries the builds that read most of a file's package first, and stops
-// after a bounded number of loads: when it stops early it reports that, rather
-// than the file being in no build.
+// The manifest does not depend on the host's platform: it states the module's
+// spec, and anything a build constraint could make differ is refused rather
+// than taken from the build the tool happens to run on. A file whose //go:build
+// line or name ties it to some builds that declares a rule, a table, a codec
+// registration or upcaster, a type a stored shape reaches, a marshaler on such
+// a type, or a constant a rule's fields, a table's edges or a shape's array
+// length names is an error naming the file, its constraint and the item. A
+// constrained file that declares none of those is ordinary platform code and is
+// not an error. A module whose every Go file is behind a constraint declares
+// nothing here; one with no Go file at all is an error carrying the load's own
+// message.
 //
 // With -base, the manifest is also compared with an earlier one, and the
 // command fails if a stored type changed in a way that breaks reading what is
 // already in the ledger: removed, moved back a version, reshaped without a
-// version bump, bumped without an upcaster, or no longer registered or upcast
-// in a build that already stored its entries.
+// version bump, or bumped without an upcaster from each earlier version.
 package main
 
 import (
 	"bytes"
 	"flag"
 	"fmt"
-	"go/build/constraint"
 	"os"
 	"path/filepath"
 	"slices"
@@ -272,11 +267,6 @@ func Incompatible(old, m *Manifest) []string {
 		case c.Version == was.Version && !sameFields(c.Fields, was.Fields):
 			problems = append(problems, fmt.Sprintf("%s changed shape without a version bump (still version %d)", c.Name, c.Version))
 		}
-		// A build that no longer registers the codec cannot decode the entries
-		// it stored, even though the module-wide list still names them.
-		if !covers(c.Build, was.Build) {
-			problems = append(problems, fmt.Sprintf("%s (%s) moved out of a build that stored it: its registration went from %s to %s, so entries already stored by a build that lost it can't be decoded", c.Name, c.Sum, describeBuild(was.Build), describeBuild(c.Build)))
-		}
 		// Entries may be stored at any version the base could read, so each
 		// needs its path to the current version: the base's upcasters, and one
 		// from every version since.
@@ -288,18 +278,6 @@ func Incompatible(old, m *Manifest) []string {
 		for _, v := range slices.Compact(needed) {
 			if !slices.Contains(c.Upcasts, v) {
 				problems = append(problems, fmt.Sprintf("%s is version %d but has no upcaster from version %d", c.Name, c.Version, v))
-				continue
-			}
-			// An upcaster is how an entry stored at v stays readable, so it has
-			// to serve every build that can hold one: the builds the base
-			// registered it in, or -- for one the bump adds -- the builds the
-			// base registered the codec in.
-			wasBuild, had := was.upcastBuild(v)
-			if !had {
-				wasBuild = was.Build
-			}
-			if nowBuild, _ := c.upcastBuild(v); !covers(nowBuild, wasBuild) {
-				problems = append(problems, fmt.Sprintf("%s is version %d but its upcaster from version %d is registered only in %s, so entries already stored at version %d by a build that lost it can't be decoded", c.Name, c.Version, v, describeBuild(nowBuild), v))
 			}
 		}
 	}
@@ -328,111 +306,6 @@ func describeBrokenRename(sum, target string, into map[string]bool, codecs []Cod
 	}
 	slices.Sort(sums)
 	return fmt.Sprintf("sum %s was renamed, but its codecs were split across %s, so the codec the entries were stored through can no longer decode them: %s", sum, strings.Join(sums, ", "), strings.Join(names, ", "))
-}
-
-// describeBuild names a build constraint in a -base message; an empty one
-// selects every build.
-func describeBuild(build string) string {
-	if build == "" {
-		return "every build"
-	}
-	return "builds where " + build
-}
-
-// maxCoverTags bounds the free tags covers enumerates both ways for each real
-// build. Past it the search is too large to decide exactly, and the two
-// constraints must match.
-const maxCoverTags = 12
-
-// covers reports whether the builds now selects include every build was
-// selects, so a registration or upcaster a build had before is still there. An
-// empty constraint selects every build.
-//
-// It asks the question one real GOOS/GOARCH pair at a time, because the tags a
-// build satisfies are not free to vary: GOOS=android also satisfies linux,
-// GOOS=ios darwin, GOOS=illumos solaris, and a unix-like GOOS satisfies unix.
-// Only the tags none of those decide are enumerated both ways.
-func covers(now, was string) bool {
-	switch {
-	case now == was:
-		return true
-	case was == "":
-		return false // every build had it, and now is narrower
-	case now == "":
-		return true
-	}
-	oldExpr, err := parseBuild(was)
-	if err != nil {
-		return false
-	}
-	newExpr, err := parseBuild(now)
-	if err != nil {
-		return false
-	}
-	goosTags, goarchTags := knownPlatformTags()
-	var free []string
-	for _, tag := range constraintTags(oldExpr, newExpr) {
-		if !goosTags[tag] && !goarchTags[tag] && tag != "unix" {
-			free = append(free, tag)
-		}
-	}
-	if len(free) > maxCoverTags {
-		return false
-	}
-	for _, pair := range platformPairs() {
-		for bits := 0; bits < 1<<len(free); bits++ {
-			set := buildTags(pair[0], pair[1])
-			for i, tag := range free {
-				set[tag] = bits&(1<<i) != 0
-			}
-			selects := func(tag string) bool { return set[tag] }
-			if oldExpr.Eval(selects) && !newExpr.Eval(selects) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// buildsOverlap reports whether some build selects both a and b, which is what
-// makes two registrations a duplicate rather than one written once per
-// platform. A build selects both exactly when it selects a but not the builds b
-// excludes, so this is the complement of covers asked whether a's builds are
-// all outside b. An empty constraint selects every build, and a constraint the
-// search cannot parse is treated as overlapping: refusing a module is
-// recoverable, merging a real duplicate is not.
-func buildsOverlap(a, b string) bool {
-	return !covers("!("+b+")", a)
-}
-
-// constraintTags lists every tag the expressions name, sorted so covers'
-// search is deterministic.
-func constraintTags(exprs ...constraint.Expr) []string {
-	seen := map[string]bool{}
-	var walk func(constraint.Expr)
-	walk = func(e constraint.Expr) {
-		switch e := e.(type) {
-		case *constraint.TagExpr:
-			seen[e.Tag] = true
-		case *constraint.NotExpr:
-			walk(e.X)
-		case *constraint.AndExpr:
-			walk(e.X)
-			walk(e.Y)
-		case *constraint.OrExpr:
-			walk(e.X)
-			walk(e.Y)
-		}
-	}
-	for _, e := range exprs {
-		walk(e)
-	}
-	tags := make([]string, 0, len(seen))
-	for tag := range seen {
-		tags = append(tags, tag)
-	}
-	slices.Sort(tags)
-	return tags
 }
 
 // sameFields compares shapes by field, not by order: decoding matches JSON

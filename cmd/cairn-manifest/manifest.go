@@ -49,20 +49,8 @@ type Codec struct {
 	Name    string `yaml:"name"`
 	Version int    `yaml:"version"`
 	Type    string `yaml:"type"`
-	// Build is the constraint the builds that register this codec share, when
-	// it is not registered in every build: "linux", "windows && amd64". It
-	// comes from the files the registration is written in, unioned when no
-	// build selects two of them, so a tree records the same membership on
-	// every host. Empty means every build. A build that does not register the
-	// codec cannot decode the entries it stored, so -base fails when this
-	// narrows.
-	Build string `yaml:"build,omitempty"`
 	// Upcasts lists the versions that have an upcaster to the next one.
 	Upcasts []int `yaml:"upcasts,omitempty"`
-	// UpcastBuilds records, for an upcaster registered in only some builds,
-	// the version it upcasts from and that build. An upcaster this does not
-	// list is registered in every build.
-	UpcastBuilds []UpcastBuild `yaml:"upcast_builds,omitempty"`
 	// Fields is the JSON shape of the type: one "name: shape" per field, with
 	// the field's omission options after the name: "?" for omitempty, "?zero"
 	// for omitzero, and "?empty,zero" for both, since the three rules omit
@@ -73,29 +61,7 @@ type Codec struct {
 	Fields []string `yaml:"fields"`
 }
 
-// UpcastBuild is one upcaster's build membership: the version it upcasts from,
-// and the constraint selecting the builds that register it.
-type UpcastBuild struct {
-	Version int    `yaml:"version"`
-	Build   string `yaml:"build"`
-}
-
 func (c Codec) key() string { return c.Sum + " " + c.Name }
-
-// upcastBuild returns the constraint the builds that register the upcaster
-// from version share, and whether the codec has one at all. An upcaster that is
-// not listed in UpcastBuilds is registered in every build.
-func (c Codec) upcastBuild(from int) (string, bool) {
-	if !slices.Contains(c.Upcasts, from) {
-		return "", false
-	}
-	for _, u := range c.UpcastBuilds {
-		if u.Version == from {
-			return u.Build, true
-		}
-	}
-	return "", true
-}
 
 // Table is one fsm table declared as a package-level variable.
 type Table struct {
@@ -116,23 +82,13 @@ type Edge struct {
 // aren't constants, a registration whose type comes from a generic helper's
 // type parameter, or a rule ID declared twice.
 //
-// A file the current build context excludes is read in a build that includes it,
-// so the manifest is the whole module's spec and not the spec of the platform
-// the tool happens to run on. A file that shares no build with the package
-// beside it is read with that package hidden, since the go command never
-// builds the two together. A file no build this tool can load includes is an
-// error naming the file and its constraint. A registration or an upcaster in a
-// file that only some builds select records that constraint, so -base can see
-// one that moved off a build that already stored its entries. A registration
-// written in more than one file no build includes together records the union of
-// their constraints, since every build that needs it still registers it.
-//
-// A stored type's shape must be the module's too, not the host's. Every type a
-// shape resolves through is read in each build that declares it, and one
-// declared differently in two files no build includes together is an error
-// naming the type and both files: two declarations have two shapes, and the
-// manifest can state one. A module whose every Go file the inherited build
-// excludes is read in a build that includes them, the same as one file.
+// A file a build constraint selects is read too, but only to be refused: the
+// manifest states one spec for the whole module and records no build for a
+// rule, a table or a stored shape, so a declaration a constraint could make
+// differ has no one answer. A constrained file that declares none of those is
+// ordinary platform code and is not an error, and a module whose every Go file
+// is behind a constraint this build leaves out declares nothing here. A module
+// with no Go file at all is still an error carrying the load's own message.
 func Extract(dir string, patterns ...string) (*Manifest, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
@@ -146,8 +102,8 @@ func Extract(dir string, patterns ...string) (*Manifest, error) {
 	pkgs, err := loadPackages(cfg, patterns...)
 	// A load that matched no package is not yet an answer: the module may be
 	// valid, with every file behind a constraint this host's build does not
-	// select. readBuilds reads those files, and the refusal stands only when
-	// no build adds one.
+	// select, which declares nothing here. The refusal below is the answer for
+	// any such file that does declare something.
 	var none noPackagesError
 	noPackages := errors.As(err, &none)
 	if err != nil && !noPackages {
@@ -155,55 +111,51 @@ func Extract(dir string, patterns ...string) (*Manifest, error) {
 	}
 
 	x := &extractor{
-		dir: dir, seen: map[string]bool{}, loaded: map[string][]string{},
+		dir: dir, seen: map[string]bool{}, dirPkg: map[string]string{},
 		ruleAt: map[string]string{}, tableAt: map[string]string{},
-		codecs: map[string]*Codec{}, codecAt: map[string][]codecSite{},
-		typeDecl: map[typeKey][]typeDecl{}, shapeRef: map[typeKey]map[string]bool{},
+		codecs: map[string]*Codec{}, codecAt: map[string]string{},
+		shapeRef: map[typeKey]map[string]bool{}, constUses: map[constKey]map[string]bool{},
+		typeConsts: map[typeKey][]constKey{},
 	}
 	if !noPackages {
 		x.extract(pkgs)
 	}
 	if len(x.errs) == 0 {
-		// A file the inherited build context left out declares nothing the
-		// manifest can see, so the build-constrained half of the module is
-		// read separately. Skipped when the load already found a declaration
-		// it cannot read: the error is the answer, and a second load only
-		// spends time on it.
-		x.readBuilds(dir, patterns)
-		// A shape is settled only once every build has been read: a type
-		// declared once per platform resolves through one declaration in each
-		// build, and the render above saw only the host's.
-		x.checkShapeBuilds()
+		// A rule's, a table's and a stored shape's values come through
+		// declarations a build can select, so what those declarations are is
+		// collected before the constrained files are refused.
+		x.shapeConsts()
+		x.refuseConstrainedSpec(dir, patterns)
 	}
+	// Upcasters are attributed whether or not extraction has already failed: an
+	// upcaster on a codec the manifest does not have is one of the answers a
+	// refused module needs.
 	x.upcastsToCodecs()
 	if len(x.errs) > 0 {
-		// A file read in several builds reports the same load error once per
-		// build, and a sibling of a broken file reports the error its package
-		// already reported; identical messages are one problem.
+		// A package read in several variants reports the same item once per
+		// variant, and identical messages are one problem.
 		slices.Sort(x.errs)
 		x.errs = slices.Compact(x.errs)
 		return nil, fmt.Errorf("%s", strings.Join(x.errs, "\n"))
 	}
-	if noPackages && len(x.seen) == 0 {
-		// Nothing was read and no build adds a file: the load's own message is
-		// the answer, not a manifest that says the module declares nothing.
-		return nil, err
-	}
-
-	// A codec registered once in each of several files no build includes
-	// together is one registration, and its membership is the union of those
-	// files' builds.
-	for key, sites := range x.codecAt {
-		x.codecs[key].Build = mergeBuilds(sites)
+	if noPackages {
+		// The load matched nothing. A module with no Go file at all is the
+		// load's own error; one whose files all exist behind constraints this
+		// build leaves out declares nothing here, and the refusals above have
+		// already answered for any of them that declares something.
+		if !wholeModule(dir, patterns) {
+			return nil, err
+		}
+		files, walkErr := moduleGoFiles(dir)
+		if walkErr != nil || len(files) == 0 {
+			return nil, err
+		}
 	}
 
 	m := &Manifest{Rules: x.rules, Tables: x.tables, Codecs: []Codec{}}
 	for _, c := range x.codecs {
 		slices.Sort(c.Upcasts)
 		c.Upcasts = slices.Compact(c.Upcasts) // a version upcast twice is replaced, not chained
-		slices.SortFunc(c.UpcastBuilds, func(a, b UpcastBuild) int {
-			return cmp.Or(cmp.Compare(a.Version, b.Version), cmp.Compare(a.Build, b.Build))
-		})
 		m.Codecs = append(m.Codecs, *c)
 	}
 	if m.Rules == nil {
@@ -320,9 +272,6 @@ type upcast struct {
 	sum, name string
 	from      int
 	pos       string
-	// build is the constraint selecting the builds that register the upcaster,
-	// derived from the file the call is written in. Empty means every build.
-	build string
 }
 
 // noPackagesError is a load that matched no package: what a module with no Go
@@ -333,28 +282,21 @@ type noPackagesError struct{ msg string }
 
 func (e noPackagesError) Error() string { return e.msg }
 
-// typeDecl is one declaration of a named type, as one build's load resolved
-// it. A type declared once per platform has one of these per build.
-type typeDecl struct {
-	at  string // the declaration's position, named the way the module's files are
-	typ types.Type
-}
-
-// codecSite is one codec.Register call: the build its file selects and where
-// it is written. A second call under the same sum and name is a duplicate only
-// if a build selects both, so the extractor keeps every call's membership.
-type codecSite struct {
-	build string
-	pos   string
-}
+// constKey names a declared constant the way a build compares it: its package
+// path and the name it is declared under. One constant declared per platform is
+// one key with one declaration in each build.
+type constKey struct{ pkg, name string }
 
 // extract adds the declarations in pkgs to x. A package's files appear again in
 // its test variant, so each file is read once, and the files its build context
-// left out are remembered for readBuilds.
+// left out are remembered for the constrained-file refusal.
 func (x *extractor) extract(pkgs []*packages.Package) {
 	for _, p := range pkgs {
 		if generatedTestMain(p) {
 			continue
+		}
+		if p.ForTest == "" && p.Dir != "" {
+			x.dirPkg[p.Dir] = p.PkgPath
 		}
 		for _, name := range p.IgnoredFiles {
 			if strings.HasSuffix(name, ".go") {
@@ -364,6 +306,8 @@ func (x *extractor) extract(pkgs []*packages.Package) {
 		for _, f := range p.Syntax {
 			name := sourceFile(p, f)
 			if x.seen[name] {
+				// The package's test variant reads the file too, and one
+				// reading is the answer.
 				continue
 			}
 			x.seen[name] = true
@@ -376,9 +320,9 @@ func (x *extractor) extract(pkgs []*packages.Package) {
 // through the copies cmd/cgo generates into the build cache, and those copies
 // are the only syntax trees the load has: each copy's line directives name the
 // file it was generated from. Naming the copy instead would leave the source
-// looking unread to the module walk, and readInBuild cannot read it -- a file
-// importing "C" is not something go/packages can type-check from its original
-// text. A generated file that names no source in the package -- cgo's own
+// looking unread to the module walk, and go/packages cannot type-check a file
+// importing "C" from its original text, so the copy is the only tree there is.
+// A generated file that names no source in the package -- cgo's own
 // _cgo_gotypes.go -- keeps its generated name, since it is not a module file
 // the walk looks for.
 func sourceFile(p *packages.Package, f *ast.File) string {
@@ -414,24 +358,27 @@ type extractor struct {
 	dir     string
 	seen    map[string]bool
 	ignored []string
-	// loaded holds, per build and package directory, the errors that build's
-	// load reported -- nil when it read the package. A sibling file needing the
-	// same build costs no second load, and still learns why the build failed.
-	loaded  map[string][]string
+	// dirPkg names the package each loaded directory declares, so a file a
+	// build constraint selects is refused with the package its items belong to.
+	dirPkg  map[string]string
 	rules   []Rule
 	ruleAt  map[string]string
 	tables  []Table
 	tableAt map[string]string
 	codecs  map[string]*Codec
-	codecAt map[string][]codecSite
+	codecAt map[string]string
 	upcasts []upcast
-	// typeDecl holds every declaration of each named type read in any build,
-	// and shapeRef the named types each stored type's shape resolves through.
-	// Together they are how a shape declared per platform is found rather than
-	// taken from whichever platform read it last.
-	typeDecl map[typeKey][]typeDecl
-	shapeRef map[typeKey]map[string]bool
-	errs     []string
+	// shapeRef names the declared types each stored type's shape resolves
+	// through, and typeConsts the constants each type declaration names as an
+	// array length. Together they say which declarations a constrained file may
+	// not hold.
+	shapeRef   map[typeKey]map[string]bool
+	typeConsts map[typeKey][]constKey
+	// constUses names what each constant the spec reads is used by: a rule's
+	// fields, a table's edges, or a stored shape's array length. A constrained
+	// file that declares one is refused with that use.
+	constUses map[constKey]map[string]bool
+	errs      []string
 }
 
 func (x *extractor) errorf(fset *token.FileSet, pos token.Pos, format string, args ...any) {
@@ -451,7 +398,91 @@ func (x *extractor) rel(path string) string {
 	return path
 }
 
+// typeConstsOf records the constants a file's type declarations name as array
+// lengths, keyed by the type. A stored shape sized by a constant a build
+// constraint selects is as build-dependent as one whose field type is declared
+// per platform, and the constant need not sit in the same file: the render has
+// the length, not the name, so the declaration is what the refusal names.
+func (x *extractor) typeConstsOf(p *packages.Package, f *ast.File) {
+	for _, decl := range f.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			obj, ok := p.TypesInfo.Defs[ts.Name].(*types.TypeName)
+			if !ok || obj.Pkg() == nil {
+				continue
+			}
+			key := typeKey{pkg: obj.Pkg().Path(), name: obj.Name()}
+			ast.Inspect(ts.Type, func(n ast.Node) bool {
+				at, ok := n.(*ast.ArrayType)
+				if !ok || at.Len == nil {
+					return true
+				}
+				ast.Inspect(at.Len, func(m ast.Node) bool {
+					if c := x.constOf(p, m); c != nil {
+						x.typeConsts[key] = append(x.typeConsts[key], constKey{pkg: c.Pkg().Path(), name: c.Name()})
+					}
+					return true
+				})
+				return true
+			})
+		}
+	}
+}
+
+// constOf returns the constant n names, or nil when it names none.
+func (x *extractor) constOf(p *packages.Package, n ast.Node) *types.Const {
+	id, ok := n.(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	c, ok := p.TypesInfo.Uses[id].(*types.Const)
+	if !ok || c.Pkg() == nil {
+		return nil
+	}
+	return c
+}
+
+// noteConsts records the constants e names, so a file a build constraint
+// selects that declares one is refused with what reads it: the value is that
+// build's, and the manifest records none.
+func (x *extractor) noteConsts(p *packages.Package, e ast.Expr, what string) {
+	ast.Inspect(e, func(n ast.Node) bool {
+		if c := x.constOf(p, n); c != nil {
+			x.noteConst(constKey{pkg: c.Pkg().Path(), name: c.Name()}, what)
+		}
+		return true
+	})
+}
+
+// noteConst records that what reads the constant c.
+func (x *extractor) noteConst(c constKey, what string) {
+	if x.constUses[c] == nil {
+		x.constUses[c] = map[string]bool{}
+	}
+	x.constUses[c][what] = true
+}
+
+// shapeConsts records the constants a stored shape's array lengths name, and is
+// called once every registration has been read: the shape's declarations are
+// recorded before the registrations that reach them are.
+func (x *extractor) shapeConsts() {
+	for key, codecs := range x.shapeRef {
+		what := "an array in the stored shape of " + strings.Join(sortedKeys(codecs), ", ")
+		for _, c := range x.typeConsts[key] {
+			x.noteConst(c, what)
+		}
+	}
+}
+
 func (x *extractor) file(p *packages.Package, f *ast.File, name string) {
+	build := fileBuild(name)
 	for _, decl := range f.Decls {
 		gen, ok := decl.(*ast.GenDecl)
 		if !ok || gen.Tok != token.VAR {
@@ -470,9 +501,9 @@ func (x *extractor) file(p *packages.Package, f *ast.File, name string) {
 				}
 				switch {
 				case isNamed(obj.Type(), specPath, "Rule"):
-					x.rule(p, ident, value)
+					x.rule(p, ident, value, build)
 				case isNamed(obj.Type(), fsmPath, "Table"):
-					x.table(p, ident, value)
+					x.table(p, ident, value, build)
 				}
 			}
 		}
@@ -480,13 +511,12 @@ func (x *extractor) file(p *packages.Package, f *ast.File, name string) {
 	// A test file declares a test's own types, not the module's: a stored type
 	// is declared in the code the ledger runs.
 	if !strings.HasSuffix(name, "_test.go") {
-		x.declaredTypes(p, f)
+		x.typeConstsOf(p, f)
 	}
 	// Codecs registered only in tests never write to the ledger.
 	if strings.HasSuffix(name, "_test.go") {
 		return
 	}
-	build := fileBuild(name)
 	ast.Inspect(f, func(n ast.Node) bool {
 		if call, ok := n.(*ast.CallExpr); ok {
 			x.codecCall(p, call, build)
@@ -495,24 +525,47 @@ func (x *extractor) file(p *packages.Package, f *ast.File, name string) {
 	})
 }
 
-func (x *extractor) rule(p *packages.Package, ident *ast.Ident, value ast.Expr) {
+func (x *extractor) rule(p *packages.Package, ident *ast.Ident, value ast.Expr, build string) {
+	r, err := x.ruleValue(p, ident, value)
+	if err != nil {
+		x.errs = append(x.errs, err.Error())
+		return
+	}
+	at := x.position(p.Fset, ident.Pos())
+	if prev, dup := x.ruleAt[r.ID]; dup {
+		x.errorf(p.Fset, ident.Pos(), "rule ID %s is also declared at %s", r.ID, prev)
+		return
+	}
+	x.ruleAt[r.ID] = at
+	x.rules = append(x.rules, r)
+	// A rule declared behind a constraint is refused by the file it is in, and
+	// what it reads is that build's, so it does not name the module's constants.
+	if build == "" {
+		x.noteConsts(p, value, "the fields of rule "+r.ID)
+	}
+}
+
+// ruleValue reads a rule literal, or reports what it cannot state exactly. It
+// is the one reading of a rule's fields, so the value this build resolves and
+// the value another build resolves are read the same way.
+func (x *extractor) ruleValue(p *packages.Package, ident *ast.Ident, value ast.Expr) (Rule, error) {
+	fail := func(pos token.Pos, format string, args ...any) (Rule, error) {
+		return Rule{}, fmt.Errorf("%s: %s", x.position(p.Fset, pos), fmt.Sprintf(format, args...))
+	}
 	lit, ok := value.(*ast.CompositeLit)
 	if !ok {
-		x.errorf(p.Fset, ident.Pos(), "rule %s must be a spec.Rule literal", ident.Name)
-		return
+		return fail(ident.Pos(), "rule %s must be a spec.Rule literal", ident.Name)
 	}
 	r := Rule{Package: p.PkgPath, Kind: x.enum(p, lit, "Kind", 0), Status: x.enum(p, lit, "Status", 0)}
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
-			x.errorf(p.Fset, elt.Pos(), "rule %s must name its fields", ident.Name)
-			return
+			return fail(elt.Pos(), "rule %s must name its fields", ident.Name)
 		}
 		field := kv.Key.(*ast.Ident).Name
 		v, ok := x.constant(p, kv.Value)
 		if !ok {
-			x.errorf(p.Fset, kv.Value.Pos(), "rule %s: %s is not a constant", ident.Name, field)
-			return
+			return fail(kv.Value.Pos(), "rule %s: %s is not a constant", ident.Name, field)
 		}
 		switch field {
 		case "ID":
@@ -530,16 +583,9 @@ func (x *extractor) rule(p *packages.Package, ident *ast.Ident, value ast.Expr) 
 		}
 	}
 	if r.ID == "" || r.Statement == "" {
-		x.errorf(p.Fset, ident.Pos(), "rule %s needs an ID and a statement", ident.Name)
-		return
+		return fail(ident.Pos(), "rule %s needs an ID and a statement", ident.Name)
 	}
-	at := x.position(p.Fset, ident.Pos())
-	if prev, dup := x.ruleAt[r.ID]; dup {
-		x.errorf(p.Fset, ident.Pos(), "rule ID %s is also declared at %s", r.ID, prev)
-		return
-	}
-	x.ruleAt[r.ID] = at
-	x.rules = append(x.rules, r)
+	return r, nil
 }
 
 // enum names value n of spec's Kind or Status type by its constant, as the
@@ -566,7 +612,7 @@ func (x *extractor) enum(p *packages.Package, lit *ast.CompositeLit, typeName st
 	return fmt.Sprintf("%s(%d)", typeName, n)
 }
 
-func (x *extractor) table(p *packages.Package, ident *ast.Ident, value ast.Expr) {
+func (x *extractor) table(p *packages.Package, ident *ast.Ident, value ast.Expr, build string) {
 	name := p.PkgPath + "." + ident.Name
 	call, ok := value.(*ast.CallExpr)
 	if !ok || !isFunc(p.TypesInfo, call, fsmPath, "New") {
@@ -584,27 +630,48 @@ func (x *extractor) table(p *packages.Package, ident *ast.Ident, value ast.Expr)
 		return
 	}
 	x.tableAt[name] = at
-	if call.Ellipsis.IsValid() {
-		x.errorf(p.Fset, call.Pos(), "table %s must list its edges, not pass a slice", ident.Name)
+	t, err := x.tableValue(p, ident, call)
+	if err != nil {
+		x.errs = append(x.errs, err.Error())
 		return
 	}
-	t := Table{Name: name, Edges: []Edge{}}
+	x.tables = append(x.tables, t)
+	// As with a rule, a table declared behind a constraint is refused by its
+	// own file and does not name the module's constants.
+	if build == "" {
+		x.noteConsts(p, call, "the edges of table "+t.Name)
+	}
+}
+
+// tableValue renders the edges an fsm.New call lists, or reports what it cannot
+// state exactly. It is the one reading of a table's values, so an edge this
+// build resolves and the same edge another build resolves are read the same way.
+func (x *extractor) tableValue(p *packages.Package, ident *ast.Ident, call *ast.CallExpr) (Table, error) {
+	t := Table{Name: p.PkgPath + "." + ident.Name, Edges: []Edge{}}
+	var errs []string
+	add := func(pos token.Pos, format string, args ...any) {
+		errs = append(errs, x.position(p.Fset, pos)+": "+fmt.Sprintf(format, args...))
+	}
+	if call.Ellipsis.IsValid() {
+		add(call.Pos(), "table %s must list its edges, not pass a slice", ident.Name)
+		return t, errors.New(strings.Join(errs, "\n"))
+	}
 	for _, arg := range call.Args {
 		lit, ok := arg.(*ast.CompositeLit)
 		if !ok {
-			x.errorf(p.Fset, arg.Pos(), "table %s: each edge must be an fsm.Edge literal", ident.Name)
+			add(arg.Pos(), "table %s: each edge must be an fsm.Edge literal", ident.Name)
 			continue
 		}
 		var e Edge
 		for _, elt := range lit.Elts {
 			kv, ok := elt.(*ast.KeyValueExpr)
 			if !ok {
-				x.errorf(p.Fset, elt.Pos(), "table %s: edges must name their fields", ident.Name)
+				add(elt.Pos(), "table %s: edges must name their fields", ident.Name)
 				break
 			}
 			v, ok := x.constant(p, kv.Value)
 			if !ok {
-				x.errorf(p.Fset, kv.Value.Pos(), "table %s: %s is not a constant", ident.Name, kv.Key.(*ast.Ident).Name)
+				add(kv.Value.Pos(), "table %s: %s is not a constant", ident.Name, kv.Key.(*ast.Ident).Name)
 				continue
 			}
 			switch kv.Key.(*ast.Ident).Name {
@@ -621,7 +688,10 @@ func (x *extractor) table(p *packages.Package, ident *ast.Ident, value ast.Expr)
 	slices.SortFunc(t.Edges, func(a, b Edge) int {
 		return cmp.Or(cmp.Compare(a.From, b.From), cmp.Compare(a.On, b.On), cmp.Compare(a.To, b.To))
 	})
-	x.tables = append(x.tables, t)
+	if len(errs) > 0 {
+		return t, errors.New(strings.Join(errs, "\n"))
+	}
+	return t, nil
 }
 
 func (x *extractor) codecCall(p *packages.Package, call *ast.CallExpr, build string) {
@@ -653,7 +723,11 @@ func (x *extractor) codecCall(p *packages.Package, call *ast.CallExpr, build str
 		}
 		n, _ := constant.Int64Val(version)
 		shape, refs := shapeFields(v)
-		x.noteShapeRefs(refs, constant.StringVal(name))
+		// A registration behind a constraint is refused by the file it is in,
+		// and its shape is that build's, so it does not name the module's shape.
+		if build == "" {
+			x.noteShapeRefs(refs, constant.StringVal(name))
+		}
 		c := &Codec{
 			// reflect resolves an alias, so the runtime names the aliased type;
 			// resolve both here or a registration through an alias is recorded
@@ -663,27 +737,17 @@ func (x *extractor) codecCall(p *packages.Package, call *ast.CallExpr, build str
 			Name:    constant.StringVal(name),
 			Version: int(n),
 			Type:    typeString(v),
-			Build:   build,
 			Fields:  shape,
 		}
-		at := x.position(p.Fset, call.Pos())
 		key := c.key()
-		sites := x.codecAt[key]
-		for _, prev := range sites {
-			if buildsOverlap(prev.build, c.Build) {
-				x.errorf(p.Fset, call.Pos(), "%s is also registered at %s", c.Name, prev.pos)
-				return
-			}
-		}
-		if prev, ok := x.codecs[key]; ok {
-			if why := codecDisagreement(prev, c); why != "" {
-				x.errorf(p.Fset, call.Pos(), "%s is registered at %s, but the two calls disagree: %s", c.Name, sites[0].pos, why)
-				return
-			}
-			x.codecAt[key] = append(sites, codecSite{build: c.Build, pos: at})
+		// A registration a build constraint selects is refused with its file,
+		// so a registration that reaches here is in every build and a second
+		// call under the same sum and name can only be a duplicate.
+		if prev, ok := x.codecAt[key]; ok {
+			x.errorf(p.Fset, call.Pos(), "%s is also registered at %s", c.Name, prev)
 			return
 		}
-		x.codecAt[key] = []codecSite{{build: c.Build, pos: at}}
+		x.codecAt[key] = x.position(p.Fset, call.Pos())
 		x.codecs[key] = c
 	case isMethod(info, call, codecPath, "Codec", "Upcast"):
 		// The declaring receiver is *codec.Codec[T] whether the caller names it
@@ -712,19 +776,19 @@ func (x *extractor) codecCall(p *packages.Package, call *ast.CallExpr, build str
 		}
 		n, _ := constant.Int64Val(from)
 		x.upcasts = append(x.upcasts, upcast{
-			sum:   typeString(sum),
-			name:  constant.StringVal(name),
-			from:  int(n),
-			pos:   x.position(p.Fset, call.Pos()),
-			build: build,
+			sum:  typeString(sum),
+			name: constant.StringVal(name),
+			from: int(n),
+			pos:  x.position(p.Fset, call.Pos()),
 		})
 	case unattributedUpcast(info, call):
 		x.errorf(p.Fset, call.Pos(), "Upcast: %s declares its own Upcast, so the codec it registers on cannot be read; call Upcast on the codec itself", types.TypeString(info.Selections[call.Fun.(*ast.SelectorExpr)].Recv(), nil))
 	}
 }
 
-// noteShapeRefs records that codec's shape resolves through refs, so a second
-// declaration of any of them is compared once every build has been read.
+// noteShapeRefs records the declared types a codec's shape resolves through, so
+// a constrained file that declares one is refused with the stored type it
+// shapes.
 func (x *extractor) noteShapeRefs(refs map[typeKey]bool, codec string) {
 	for ref := range refs {
 		if x.shapeRef[ref] == nil {
@@ -734,119 +798,10 @@ func (x *extractor) noteShapeRefs(refs map[typeKey]bool, codec string) {
 	}
 }
 
-// declaredTypes records the types f declares, with the build's own type
-// information, so a type declared once per platform can be compared after every
-// build has been read.
-func (x *extractor) declaredTypes(p *packages.Package, f *ast.File) {
-	for _, decl := range f.Decls {
-		gen, ok := decl.(*ast.GenDecl)
-		if !ok || gen.Tok != token.TYPE {
-			continue
-		}
-		for _, spec := range gen.Specs {
-			ts, ok := spec.(*ast.TypeSpec)
-			if !ok {
-				continue
-			}
-			obj, ok := p.TypesInfo.Defs[ts.Name].(*types.TypeName)
-			if !ok || obj.Pkg() == nil || obj.Type() == nil {
-				continue
-			}
-			key := typeKey{pkg: obj.Pkg().Path(), name: obj.Name()}
-			x.typeDecl[key] = append(x.typeDecl[key], typeDecl{at: x.position(p.Fset, ts.Pos()), typ: obj.Type()})
-		}
-	}
-}
-
-// checkShapeBuilds refuses a stored type whose shape resolves through a type
-// declared in more than one file. Two declarations of one type are necessarily
-// in files no build includes together -- a module that could build both would
-// not compile -- so the shape belongs to a build rather than to the module. The
-// manifest states one shape and records no build for it, so a difference is an
-// error naming the type and the two declarations, in the same way as a
-// registration the tool cannot state exactly.
-func (x *extractor) checkShapeBuilds() {
-	var keys []typeKey
-	for key := range x.shapeRef {
-		if len(x.typeDecl[key]) > 1 {
-			keys = append(keys, key)
-		}
-	}
-	slices.SortFunc(keys, func(a, b typeKey) int {
-		return cmp.Or(cmp.Compare(a.pkg, b.pkg), cmp.Compare(a.name, b.name))
-	})
-	for _, key := range keys {
-		x.refuseShapeDifference(key)
-	}
-}
-
-// refuseShapeDifference compares the declarations of one type in the stored
-// shape. Two declarations that render the same shape are one shape, so a type
-// given the same fields on every platform is not refused. Field order is
-// ignored, as the -base comparison ignores it: decoding matches JSON keys by
-// name.
-func (x *extractor) refuseShapeDifference(key typeKey) {
-	decls := slices.Clone(x.typeDecl[key])
-	// Sorted by position so the same tree is refused in the same words on
-	// every host, whichever declaration this host's build resolved.
-	slices.SortFunc(decls, func(a, b typeDecl) int { return cmp.Compare(a.at, b.at) })
-	want := fields(decls[0].typ)
-	codecs := make([]string, 0, len(x.shapeRef[key]))
-	for name := range x.shapeRef[key] {
-		codecs = append(codecs, name)
-	}
-	slices.Sort(codecs)
-	for _, d := range decls[1:] {
-		got := fields(d.typ)
-		if sameFields(want, got) {
-			continue
-		}
-		x.errs = append(x.errs, fmt.Sprintf(
-			"%s: type %s.%s is also declared at %s with a different shape ([%s] there and [%s] here), so the shape of the stored type %s depends on the build and the manifest can't state it",
-			decls[0].at, key.pkg, key.name, d.at, strings.Join(want, ", "), strings.Join(got, ", "), strings.Join(codecs, ", ")))
-	}
-}
-
-// codecDisagreement explains why c cannot share a manifest entry with a call
-// already recorded under the same sum and name, or "" when the two agree. Calls
-// no build includes together are one registration only if they say the same
-// thing: one entry cannot carry two versions, types or field shapes.
-func codecDisagreement(prev, c *Codec) string {
-	switch {
-	case prev.Version != c.Version:
-		return fmt.Sprintf("version %d there and version %d here", prev.Version, c.Version)
-	case prev.Type != c.Type:
-		return fmt.Sprintf("type %s there and type %s here", prev.Type, c.Type)
-	case !sameFields(prev.Fields, c.Fields):
-		return fmt.Sprintf("fields [%s] there and [%s] here", strings.Join(prev.Fields, ", "), strings.Join(c.Fields, ", "))
-	}
-	return ""
-}
-
-// mergeBuilds returns the constraint selecting the builds any of sites selects.
-// The builds are sorted first so the same tree records the same union on every
-// host.
-func mergeBuilds(sites []codecSite) string {
-	builds := make([]string, len(sites))
-	for i, s := range sites {
-		builds[i] = s.build
-	}
-	slices.Sort(builds)
-	builds = slices.Compact(builds)
-	if len(builds) == 0 || builds[0] == "" {
-		return ""
-	}
-	union := builds[0]
-	for _, b := range builds[1:] {
-		union = orBuilds(union, b)
-	}
-	return union
-}
-
+// upcastsToCodecs attaches each upcaster to the codec it is registered on. An
+// upcaster in a file a build constraint selects is refused with that file, so
+// one that reaches here is registered in every build.
 func (x *extractor) upcastsToCodecs() {
-	// A version can be upcast from more than one file -- one per build that
-	// registers it -- so its membership is the union of those files' builds.
-	builds := map[string]map[int]string{}
 	for _, u := range x.upcasts {
 		c, ok := x.codecs[Codec{Sum: u.sum, Name: u.name}.key()]
 		if !ok {
@@ -854,27 +809,6 @@ func (x *extractor) upcastsToCodecs() {
 			continue
 		}
 		c.Upcasts = append(c.Upcasts, u.from)
-		byVersion := builds[c.key()]
-		if byVersion == nil {
-			byVersion = map[int]string{}
-			builds[c.key()] = byVersion
-		}
-		// A missing entry is not "every build": only a recorded empty
-		// constraint is. Combine only with another call's membership.
-		if prev, ok := byVersion[u.from]; ok {
-			byVersion[u.from] = orBuilds(prev, u.build)
-		} else {
-			byVersion[u.from] = u.build
-		}
-	}
-	for key, byVersion := range builds {
-		c := x.codecs[key]
-		for from, build := range byVersion {
-			if build == "" { // every build registers it, so there is nothing to record
-				continue
-			}
-			c.UpcastBuilds = append(c.UpcastBuilds, UpcastBuild{Version: from, Build: build})
-		}
 	}
 }
 

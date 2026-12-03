@@ -1,13 +1,14 @@
 package main
 
 // The manifest is the module's spec, not the spec of the platform the tool runs
-// on: a declaration behind a build constraint is read in a build that includes
-// it, and a file no build includes is an error rather than a silent omission.
+// on. A file a build constraint selects may not declare or contribute to
+// anything the manifest records, because the manifest states one spec and
+// records no build for a rule, a table or a shape; such a file is refused with
+// its constraint and the item. A constrained file that declares nothing here is
+// ordinary platform code.
 
 import (
-	"bytes"
 	"fmt"
-	"go/build"
 	"os"
 	"path/filepath"
 	"slices"
@@ -171,75 +172,42 @@ func ruleIDs(m *Manifest) []string {
 	return ids
 }
 
-// TestABuildConstrainedDeclarationIsInTheManifestOnEveryPlatform holds the
-// manifest to the whole module: every codec, rule and table the source declares
-// is in it whichever platform generated it, and the two manifests are the same
-// file, so -base can never see the other platform's stored type as removed.
-func TestABuildConstrainedDeclarationIsInTheManifestOnEveryPlatform(t *testing.T) {
+// TestABuildConstrainedSpecIsRefusedOnEveryPlatform holds the refusal to the
+// whole module: a codec, rule or table declared in a file a constraint selects
+// is refused, naming the file, its constraint and the item, and the same tree is
+// refused in the same words on either host. A manifest that kept one build's
+// declaration would be stale on the other, and -base would read the difference
+// as a stored type removed.
+func TestABuildConstrainedSpecIsRefusedOnEveryPlatform(t *testing.T) {
 	dir := constrainedModule(t)
 
-	manifests := map[string]*Manifest{}
+	var msgs []string
 	for _, goos := range []string{"linux", "darwin"} {
 		t.Setenv("GOOS", goos)
 		m, err := Extract(dir, "./...")
-		if err != nil {
-			t.Fatalf("extracting for %s: %v", goos, err)
+		if err == nil {
+			t.Fatalf("extracting for %s recorded one build's spec for a module whose declarations a constraint selects", goos)
 		}
-		manifests[goos] = m
-	}
-
-	wantCodecs := []string{"constrained.common", "constrained.darwin_only", "constrained.linux", "constrained.other"}
-	wantRules := []string{"C1", "L1", "O1", "T1"}
-	for _, goos := range []string{"linux", "darwin"} {
-		m := manifests[goos]
-		if got := codecNames(m); !slices.Equal(got, wantCodecs) {
-			t.Errorf("the manifest generated on %s has codecs %v, want %v", goos, got, wantCodecs)
-		}
-		if got := ruleIDs(m); !slices.Equal(got, wantRules) {
-			t.Errorf("the manifest generated on %s has rules %v, want %v", goos, got, wantRules)
-		}
-		if len(m.Tables) != 1 || m.Tables[0].Name != "example.com/constrained.Lifecycle" {
-			t.Errorf("the manifest generated on %s has tables %+v, want the one declared behind //go:build linux", goos, m.Tables)
-		}
-	}
-
-	linux, err := encode(manifests["linux"])
-	if err != nil {
-		t.Fatal(err)
-	}
-	darwin, err := encode(manifests["darwin"])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(linux, darwin) {
-		t.Errorf("one source tree produced two manifests:\n--- linux\n%s\n--- darwin\n%s", linux, darwin)
-	}
-}
-
-// TestTheManifestRecordsTheBuildsThatRegisterAStoredType holds the manifest to
-// the other half of the build search: reading every declaration is not enough
-// when a stored type moves off a platform, because the module-wide list is then
-// unchanged and -base would see no removal. Each codec records the builds its
-// registration is written for, taken from the file so every host agrees.
-func TestTheManifestRecordsTheBuildsThatRegisterAStoredType(t *testing.T) {
-	dir := constrainedModule(t)
-	want := map[string]string{
-		"constrained.common":      "",       // an unconstrained file is in every build
-		"constrained.linux":       "linux",  // //go:build linux
-		"constrained.other":       "!linux", // //go:build !linux
-		"constrained.darwin_only": "darwin",
-	}
-	for _, goos := range []string{"linux", "darwin"} {
-		t.Setenv("GOOS", goos)
-		m, err := Extract(dir, "./...")
-		if err != nil {
-			t.Fatalf("extracting for %s: %v", goos, err)
-		}
-		for _, c := range m.Codecs {
-			if w, ok := want[c.Name]; ok && c.Build != w {
-				t.Errorf("%s extracted on %s records build %q, want %q", c.Name, goos, c.Build, w)
+		for _, want := range []string{
+			"linux.go: //go:build linux: declares rule LinuxRule",
+			"linux.go: //go:build linux: declares table example.com/constrained.Lifecycle",
+			"linux.go: //go:build linux: declares a codec registration (constrained.linux)",
+			"other.go: //go:build !linux: declares rule OtherRule",
+			"other.go: //go:build !linux: declares a codec registration (constrained.other)",
+			"tools/tools.go: //go:build tools: declares rule ToolsRule",
+			"onlydarwin/only.go: //go:build darwin: declares a codec registration (constrained.darwin_only)",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("refusing on %s does not name %q:\n%s", goos, want, err)
 			}
 		}
+		if m != nil {
+			t.Errorf("a refused extraction returned a manifest on %s", goos)
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
 	}
 }
 
@@ -276,59 +244,6 @@ func TestFileBuildReadsTheFileNameAndTheBuildLine(t *testing.T) {
 		}
 		if got := fileBuild(path); got != tc.want {
 			t.Errorf("%s: build %q, want %q", tc.name, got, tc.want)
-		}
-	}
-}
-
-// extraTags feeds the build search: a custom tag that only a later legacy
-// // +build line names must still be offered, or the file is never read.
-func TestExtraTagsReadsEveryLegacyBuildLine(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "foo.go")
-	src := "// +build linux\n// +build cairnqa\n\npackage x\n"
-	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := extraTags(path); !slices.Equal(got, []string{"cairnqa"}) {
-		t.Errorf("extra tags %v, want [cairnqa]", got)
-	}
-}
-
-// The tags a build satisfies are the go command's rule, not this tool's: the
-// target's GOOS and GOARCH, the OS they imply, and "unix" for a unix-like
-// GOOS. buildTags carries a copy of go/build's unix table because the module
-// cannot import it, so this compares that copy with go/build itself rather
-// than with a second reading of the same docs.
-func TestBuildTagsMatchTheGoCommand(t *testing.T) {
-	goosTags, goarchTags := knownPlatformTags()
-	probes := []string{"unix"}
-	for tag := range goosTags {
-		probes = append(probes, tag)
-	}
-	for tag := range goarchTags {
-		probes = append(probes, tag)
-	}
-	slices.Sort(probes)
-
-	// The tag is not the last _segment of the name, so the file name states no
-	// constraint of its own and only the build line decides.
-	dir := t.TempDir()
-	for _, tag := range probes {
-		src := "//go:build " + tag + "\n\npackage probe\n"
-		if err := os.WriteFile(filepath.Join(dir, tag+"_probe.go"), []byte(src), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, pair := range platformPairs() {
-		ctxt := build.Context{GOOS: pair[0], GOARCH: pair[1], Compiler: "gc"}
-		tags := buildTags(pair[0], pair[1])
-		for _, tag := range probes {
-			match, err := ctxt.MatchFile(dir, tag+"_probe.go")
-			if err != nil {
-				t.Fatalf("%s/%s: %v", pair[0], pair[1], err)
-			}
-			if match != tags[tag] {
-				t.Errorf("%s/%s: go/build says %q is %t, buildTags says %t", pair[0], pair[1], tag, match, tags[tag])
-			}
 		}
 	}
 }
@@ -375,12 +290,13 @@ var NeverRule = spec.Rule{ID: "N1", Kind: spec.Can, Status: spec.Proposed, State
 	}
 }
 
-// A build that fails is not the whole answer: the same file is in other builds,
-// and the one it belongs to may be later in the search. Here a_use.go is
-// selected by either tag but only type-checks with both, so the first builds
-// tried report an error and a later one reads it.
-func TestABuildThatFailsDoesNotStopAnotherReadingTheFile(t *testing.T) {
-	dir := writeModule(t, `module example.com/fallback
+// A file a build constraint selects is only a problem when it declares or
+// contributes to something the manifest records. Ordinary platform code -- a
+// syscall wrapper, a path separator -- is not, and refusing it would make every
+// module with platform files unextractable. The helper here is called from
+// unconstrained code, so the package needs it in the build that includes it.
+func TestAConstrainedFileThatHoldsNoSpecIsNotRefused(t *testing.T) {
+	dir := writeModule(t, `module example.com/platformcode
 
 go 1.26.0
 
@@ -388,80 +304,58 @@ require github.com/anyweez/cairn v0.0.0
 
 replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
 `, map[string]string{
-		"events.go": `package events
+		"events.go": `package platformcode
 
 import "github.com/anyweez/cairn/codec"
 
 type Event interface{ isEvent() }
 
-type Common struct {
+type Created struct {
 	ID string ` + "`json:\"id\"`" + `
 }
 
-func (Common) isEvent() {}
+func (Created) isEvent() {}
 
 func Codecs() *codec.Codec[Event] {
 	c := codec.New[Event]()
-	codec.Register[Common](c, "constrained.common", 1)
+	codec.Register[Created, Event](c, "platformcode.created", 1)
 	return c
 }
+
+var Separator = pathSeparator()
 `,
-		// Sorted before z_def.go, so it is the file whose search has to survive
-		// the builds that select it without the declaration it uses.
-		"a_use.go": `//go:build cairnqa || cairnqa2
+		"sys_linux.go": `//go:build linux
 
-package events
+package platformcode
 
-import "github.com/anyweez/cairn/codec"
-
-type Tagged struct {
-	Path Detail ` + "`json:\"path\"`" + `
-}
-
-func (Tagged) isEvent() {}
-
-func init() {
-	codec.Register[Tagged](Codecs(), "constrained.tagged", 1)
-}
+func pathSeparator() string { return "/" }
 `,
-		"z_def.go": `//go:build cairnqa && cairnqa2
+		"sys_other.go": `//go:build !linux
 
-package events
+package platformcode
 
-type Detail struct {
-	Text string ` + "`json:\"text\"`" + `
-}
+func pathSeparator() string { return "_" }
 `,
 	})
 
-	m, err := Extract(dir, "./...")
-	if err != nil {
-		t.Fatalf("a file that type-checks in one build was refused because another build failed: %v", err)
-	}
-	if got := codecNames(m); !slices.Equal(got, []string{"constrained.common", "constrained.tagged"}) {
-		t.Errorf("codecs: %v", got)
-	}
-	for _, c := range m.Codecs {
-		if c.Name == "constrained.tagged" && !slices.Equal(c.Fields, []string{"path: {text: string}"}) {
-			t.Errorf("the tagged type's shape: %v", c.Fields)
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		m, err := Extract(dir, "./...")
+		if err != nil {
+			t.Fatalf("a module whose platform files hold no spec was refused on %s: %v", goos, err)
+		}
+		if got := codecNames(m); !slices.Equal(got, []string{"platformcode.created"}) {
+			t.Errorf("codecs on %s: %v", goos, got)
 		}
 	}
 }
 
-// A file that declares a package its directory's other files do not is in no
-// build of that directory: the generator behind //go:build ignore, the tools
-// file in a package of its own. The go command keeps it out of every build of
-// the package beside it and go build ./... accepts the module, so the load that
-// enables its tag can only ever fail. The file is read with the other package
-// hidden: the module gets its manifest, and a rule declared in the file is in it
-// rather than dropped with a load that could never work.
-func TestAFileBesideAnotherPackageIsRead(t *testing.T) {
-	for _, tc := range []struct{ name, constraint string }{
-		{"a generator behind the ignore tag", "//go:build ignore\n\npackage main\n"},
-		{"a tools file in its own package", "//go:build tools\n\npackage tools\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := writeModule(t, `module example.com/beside
+// A rule is recorded from a test file too -- a machine's rules usually live
+// with its spec test -- so a rule in a constrained test file is one build's spec
+// like any other, and so is a rule written through an alias of spec.Rule. Both
+// are refused, naming the file, its constraint and the declaration.
+func TestARuleInAConstrainedTestFileOrAliasIsRefused(t *testing.T) {
+	dir := writeModule(t, `module example.com/testrule
 
 go 1.26.0
 
@@ -469,45 +363,176 @@ require github.com/anyweez/cairn v0.0.0
 
 replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
 `, map[string]string{
-				"lib.go": `package beside
+		"events.go": `package testrule
 
 import "github.com/anyweez/cairn/spec"
 
-var GoodRule = spec.Rule{ID: "G1", Kind: spec.Can, Status: spec.Proposed, Statement: "Read from the package."}
+var CommonRule = spec.Rule{ID: "C1", Kind: spec.Can, Status: spec.Proposed, Statement: "Every build has this one."}
 `,
-				"lib_test.go": `package beside_test
+		"rules_linux_test.go": `//go:build linux
+
+package testrule
 
 import (
 	"testing"
 
-	"example.com/beside"
+	"github.com/anyweez/cairn/spec"
 )
 
-func TestNothing(t *testing.T) { _ = beside.GoodRule }
+var LinuxTestRule = spec.Rule{ID: "T1", Kind: spec.Can, Status: spec.Proposed, Statement: "Only a Linux test declares this."}
+
+func TestNothing(t *testing.T) { _ = LinuxTestRule }
 `,
-				"never.go": tc.constraint + `
+		"alias_other_test.go": `//go:build !linux
+
+package testrule
+
 import "github.com/anyweez/cairn/spec"
 
-var NeverBuiltRule = spec.Rule{ID: "N1", Kind: spec.Can, Status: spec.Proposed, Statement: "Declared in a file no build includes."}
-`,
-			})
+type Alias = spec.Rule
 
-			m, err := Extract(dir, "./...")
-			if err != nil {
-				t.Fatalf("a module with %s cannot produce a manifest: %v", tc.name, err)
+var AliasRule = Alias{ID: "T2", Kind: spec.Can, Status: spec.Proposed, Statement: "Written through an alias of spec.Rule."}
+`,
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: a rule in a constrained test file was recorded as the module's spec", goos)
+		}
+		for _, want := range []string{
+			"rules_linux_test.go: //go:build linux", "declares rule LinuxTestRule",
+			"alias_other_test.go: //go:build !linux", "declares rule AliasRule",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
 			}
-			if got := ruleIDs(m); !slices.Equal(got, []string{"G1", "N1"}) {
-				t.Errorf("rules: %v, want the package's rule and the one declared beside it", got)
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+}
+
+// An alias is package-scoped: a rule written through one declared in another
+// file is still a rule, and the extractor records it from any build that reads
+// both. A constrained file that writes a rule through a sibling's alias, or
+// through an alias of that alias, is therefore refused like the direct form, on
+// every host.
+func TestARuleThroughAnAliasInAnotherFileIsRefused(t *testing.T) {
+	dir := writeModule(t, `module example.com/faralias
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"events.go": `package faralias
+
+import "github.com/anyweez/cairn/spec"
+
+type Rule2 = spec.Rule
+
+type Rule3 = Rule2
+
+var CommonRule = spec.Rule{ID: "C1", Kind: spec.Can, Status: spec.Proposed, Statement: "Every build has this one."}
+`,
+		"rule_linux.go": `//go:build linux
+
+package faralias
+
+import "github.com/anyweez/cairn/spec"
+
+var LinuxRule = Rule2{ID: "L1", Kind: spec.Never, Status: spec.Established, Statement: "Written through another file's alias."}
+
+var ChainedRule = Rule3{ID: "L2", Kind: spec.Never, Status: spec.Established, Statement: "Through an alias of an alias."}
+`,
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: a rule in a constrained file was recorded as the module's spec", goos)
+		}
+		for _, want := range []string{
+			"rule_linux.go: //go:build linux", "declares rule LinuxRule", "declares rule ChainedRule",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
 			}
-		})
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+}
+
+// A file this build does not read need not be a file with a build constraint:
+// a cgo file is left out when cgo is off, and a host that reads it writes a
+// spec this one would not. The refusal names the file and the declaration
+// rather than writing a manifest that states less than the module declares.
+func TestASpecInAFileThisBuildDidNotReadIsRefused(t *testing.T) {
+	dir := writeModule(t, `module example.com/unread
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"events.go": `package unread
+
+import "github.com/anyweez/cairn/spec"
+
+var CommonRule = spec.Rule{ID: "C1", Kind: spec.Can, Status: spec.Proposed, Statement: "Declared in ordinary Go."}
+`,
+		"native.go": `package unread
+
+/*
+#include <stdlib.h>
+*/
+import "C"
+
+import "github.com/anyweez/cairn/spec"
+
+var NativeRule = spec.Rule{ID: "N1", Kind: spec.Never, Status: spec.Established, Statement: "Declared beside a cgo preamble."}
+`,
+	})
+
+	// The premise is that this host can read the cgo file at all: with cgo on
+	// the load reads it through cmd/cgo's generated copy. A host with no cgo
+	// toolchain skips rather than reading a refusal it did not cause.
+	m, err := Extract(dir, "./...")
+	if err != nil {
+		t.Skipf("this host cannot read a cgo package: %v", err)
+	}
+	if !slices.Contains(ruleIDs(m), "N1") {
+		t.Skipf("this host does not read the cgo file: %v", ruleIDs(m))
+	}
+
+	t.Setenv("CGO_ENABLED", "0")
+	_, err = Extract(dir, "./...")
+	if err == nil {
+		t.Fatal("a rule in a file this build did not read was silently left out of the manifest")
+	}
+	for _, want := range []string{"native.go", "absent from this build", "declares rule NativeRule"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not name %q: %v", want, err)
+		}
 	}
 }
 
 // A cgo file is read through cmd/cgo's generated copy of it, so it needs no
 // second read even when it is the only file in its package and declares
-// nothing the manifest lists. A host whose environment has cgo off reads no
-// such file at all, and the manifest is the module's rather than the host's, so
-// the build that reads the file has cgo on however the tool was started.
+// nothing the manifest lists. A host with cgo off reads no such file at all,
+// and it declares nothing the manifest records, so no manifest differs by it.
 func TestACgoFileInItsOwnPackageIsReadWithCgoOff(t *testing.T) {
 	dir := writeModule(t, `module example.com/ownpackage
 
@@ -555,78 +580,6 @@ func Hash(s string) int {
 	}
 	if got := ruleIDs(m); !slices.Equal(got, []string{"C1"}) {
 		t.Errorf("rules: %v, want the plain package's rule", got)
-	}
-}
-
-// The search tries the builds that read most of the file's package first. A
-// file whose own line names only a tag can use a declaration a sibling declares
-// for one platform, so it type-checks only in the build that reads that
-// sibling. Here a_use.go is in every build that enables the tag, but only the
-// freebsd ones also read bsd.go. Sorting the candidates must put those first,
-// or the budget is spent on platforms where the declaration is missing.
-func TestContextsTryTheBuildThatReadsMostOfThePackage(t *testing.T) {
-	dir := writeModule(t, `module example.com/order
-
-go 1.26.0
-`, map[string]string{
-		"events.go": "package events\n",
-		"a_use.go":  "//go:build cairnqa\n\npackage events\n\nconst _ = BSDOnly\n",
-		"bsd.go":    "//go:build cairnqa && freebsd\n\npackage events\n\nconst BSDOnly = 1\n",
-	})
-
-	contexts := contexts(filepath.Join(dir, "a_use.go"))
-	if len(contexts) == 0 {
-		t.Fatal("no build selects a file tagged cairnqa")
-	}
-	if got := contexts[0].goos; got != "freebsd" {
-		t.Fatalf("the first build tried is %s; want freebsd, the only one that reads bsd.go as well", got)
-	}
-}
-
-// A search that stopped at maxBuildsPerFile has not shown the file to be in no
-// build, so its error must not say so. It names the file and its constraint,
-// says the search stopped, and carries the loader's messages for the builds it
-// did try -- the file may still be readable, and the next reader must be able to
-// tell that from a broken file's error.
-func TestASearchThatStoppedEarlySaysSo(t *testing.T) {
-	err := searchFailure("a_use.go", "//go:build cairnqa", 8, true, []string{"loading packages:\n  ./a_use.go:14:6: undefined: BSDOnly"})
-	for _, want := range []string{"a_use.go", "//go:build cairnqa", "the search stopped after trying 8 builds", "builds that select it were left untried", "undefined: BSDOnly"} {
-		if !strings.Contains(err, want) {
-			t.Errorf("the error does not say %q:\n%s", want, err)
-		}
-	}
-	if strings.Contains(err, "no build this tool can load includes the file") {
-		t.Errorf("an incomplete search claims the file is in no build:\n%s", err)
-	}
-}
-
-// A codec is a duplicate only when one build selects both its files. The
-// recorded constraints are go build constraints, so two files can be exclusive
-// without naming opposite tags: linux and windows never meet, while linux and
-// amd64 do on every linux/amd64 build.
-func TestBuildsOverlap(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		a, b string
-		want bool
-	}{
-		{"every build and a platform", "", "linux", true},
-		{"two platforms", "linux", "windows", false},
-		{"a platform and a narrower build", "linux", "linux && amd64", true},
-		{"an OS and an architecture", "linux", "amd64", true},
-		{"an OS the other implies", "linux", "android", true},
-		{"a build and its negation", "linux", "!linux", false},
-		{"two disjoint narrow builds", "linux && amd64", "windows || darwin", false},
-		{"a free tag and a narrower build", "tools", "tools && linux", true},
-		{"one free tag on two platforms", "tools && linux", "tools && windows", false},
-		{"the unix tag and windows", "unix", "windows", false},
-		{"the unix tag and a unix OS", "unix", "darwin", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := buildsOverlap(tc.a, tc.b); got != tc.want {
-				t.Errorf("buildsOverlap(%q, %q) = %t, want %t", tc.a, tc.b, got, tc.want)
-			}
-		})
 	}
 }
 
@@ -730,6 +683,119 @@ func init() { codec.Register[Other](Events, "narrow.other", 1) }
 	}
 	if got := codecNames(m); !slices.Equal(got, []string{"narrow.pkg"}) {
 		t.Errorf("a pattern selecting one package recorded %v, want only narrow.pkg", got)
+	}
+}
+
+// The two sides of a file's constraint matter even when only one side has a
+// file. A MarshalJSON declared in a linux-only file makes a stored type a
+// string on linux and an object elsewhere, with no file declaring the
+// elsewhere. A search that reads only the files this host excludes records the
+// method's shape on a linux host and refuses the tree on any other, so one
+// correct-looking tree produces a manifest on one host and an error on the
+// next. Both hosts read both sides, and both refuse.
+func TestAValueOneSideOfAFileDecidesIsRefusedOnEveryHost(t *testing.T) {
+	dir := writeModule(t, `module example.com/marshalone
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"events.go": `package marshalone
+
+import "github.com/anyweez/cairn/codec"
+
+type Event interface{ isEvent() }
+
+type Stamp struct {
+	Raw string ` + "`json:\"raw\"`" + `
+}
+
+func (Stamp) isEvent() {}
+
+func Codecs() *codec.Codec[Event] {
+	c := codec.New[Event]()
+	codec.Register[Stamp](c, "marshalone.recorded", 1)
+	return c
+}
+`,
+		"marshal_linux.go": `//go:build linux
+
+package marshalone
+
+func (Stamp) MarshalJSON() ([]byte, error) { return []byte("\"stamp\""), nil }
+`,
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("extracting for %s recorded one build's shape for a type whose method set depends on the build", goos)
+		}
+		for _, want := range []string{"Stamp", "marshal_linux.go"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("refusing on %s does not name %s: %v", goos, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+}
+
+// A rule's fields are constants too, and a constant can be declared once per
+// platform: one declaration is then two different rules. A rule records no
+// build in the manifest, so both hosts must refuse rather than record the one
+// their build resolved.
+func TestARuleWhoseFieldsComeFromPlatformConstantsIsRefusedOnEveryHost(t *testing.T) {
+	dir := writeModule(t, `module example.com/platformrule
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"rules.go": `package platformrule
+
+import "github.com/anyweez/cairn/spec"
+
+var Open = spec.Rule{ID: "R1", Kind: spec.Can, Status: spec.Proposed, Statement: start}
+`,
+		"start_linux.go": `//go:build linux
+
+package platformrule
+
+const start = "opening on linux"
+`,
+		"start_other.go": `//go:build !linux
+
+package platformrule
+
+const start = "opening elsewhere"
+`,
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("extracting for %s recorded one build's statement for a rule whose constant is declared per platform", goos)
+		}
+		for _, want := range []string{"R1", "start_linux.go", "start_other.go"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("refusing on %s does not name %s: %v", goos, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
 	}
 }
 

@@ -3,25 +3,9 @@ package main
 // A module may hold a file that imports "C". The go command reads such a file
 // through a cgo-generated copy of it, so packages.Load's syntax tree names the
 // generated file and never the original: the file's rule is in the manifest,
-// but the original path is not in the extractor's `seen` set. The whole-module
-// walk that finds constrained packages then lists it as unread, and
-// readInBuild tries to load it — and no build type-checks a file whose body is
-//
-//	import "C"
-//
-// because go/packages has no metadata for the pseudo-package C. The search
-// spends its eight builds and the module is refused:
-//
-//	native.go: file name "native.go": the search stopped after trying 8 builds
-//	without one that type-checks the file, and builds that select it were left
-//	untried
-//
-// The file declares no build constraint, so no build was left untried: every
-// build on a cgo-enabled host includes it, and the tool cannot read it there.
-// With cgo disabled the loads succeed and never read the file at all, and the
-// same refusal comes with no load error to explain it. Either way a module
-// that `go build ./...` and `go vet ./...` accept cannot produce its manifest,
-// and no flag clears it.
+// but the original path is not in the extractor's `seen` set. Nothing may treat
+// that path as a file no build has read and refuse the module for it, when the
+// load has read its declarations.
 //
 // The premise below is what separates this from "the module is broken": a
 // pattern that does not walk the whole module reads the file's declarations

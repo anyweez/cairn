@@ -3,21 +3,20 @@ package main
 // The stored type itself declared once per platform, rather than one of its
 // fields' types: the ordinary Go way to give a value a platform-specific
 // representation. The registration is unconstrained, so the codec is in the
-// manifest on every host, but the shape it records is whichever declaration the
-// host's build selected. One tree then has two shapes, the committed file is
-// stale on every host that did not generate it, and -base calls the other
-// platform's declaration a wire change without a version bump.
+// manifest on every host, but the shape it records would be whichever
+// declaration the host's build selected. One tree would then have two shapes,
+// the committed file would be stale on every host that did not generate it, and
+// -base would call the other platform's declaration a wire change without a
+// version bump.
 //
-// As with every declaration the extractor cannot state exactly, either answer
-// is acceptable: the same manifest on every host, or a refusal naming the
-// declarations that disagree. Picking one host's shape and exiting 0 is not.
+// The extractor refuses it, naming the declarations, rather than picking one
+// host's shape.
 //
 // This is the case t3090's sixth note describes; the reproduction it names
 // (zzqa_stored_shape_is_the_same_on_every_host_test.go) took its filename into
 // the tree first for the field-type half, so this one carries a different name.
 
 import (
-	"bytes"
 	"strings"
 	"testing"
 )
@@ -74,46 +73,24 @@ func (Payload) isEvent() {}
 	})
 }
 
-// qaNamesPayloadDeclaration reports whether err names the type declared per
-// platform, or either file that declares it.
-func qaNamesPayloadDeclaration(err error) bool {
-	msg := err.Error()
-	for _, want := range []string{"Payload", "payload_linux.go", "payload_other.go"} {
-		if strings.Contains(msg, want) {
-			return true
-		}
-	}
-	return false
-}
-
 func TestQAStoredTypeDeclaredOncePerPlatformIsTheSameOnEveryHost(t *testing.T) {
 	dir := qaPayloadModule(t)
 
-	extract := func(goos string) ([]byte, error) {
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
 		t.Setenv("GOOS", goos)
-		m, err := Extract(dir, "./...")
-		if err != nil {
-			return nil, err
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: one declaration's shape for a stored type was recorded as the module's", goos)
 		}
-		return encode(m)
-	}
-
-	linux, linuxErr := extract("linux")
-	darwin, darwinErr := extract("darwin")
-
-	if linuxErr != nil || darwinErr != nil {
-		if (linuxErr == nil) != (darwinErr == nil) {
-			t.Fatalf("the same tree was read on one host and refused on the other: on linux: %v; elsewhere: %v", linuxErr, darwinErr)
-		}
-		for _, err := range []error{linuxErr, darwinErr} {
-			if !qaNamesPayloadDeclaration(err) {
-				t.Fatalf("refused without naming the type declared once per platform: %v", err)
+		for _, want := range []string{"payload_linux.go", "payload_other.go", "Payload", "payload.stored"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
 			}
 		}
-		return
+		msgs = append(msgs, err.Error())
 	}
-
-	if !bytes.Equal(linux, darwin) {
-		t.Fatalf("one source tree produced two manifests for a stored type declared once per platform, and both runs exited 0:\n%s\n---\n%s", linux, darwin)
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
 	}
 }

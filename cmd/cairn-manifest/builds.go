@@ -2,104 +2,472 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
+	"go/ast"
 	"go/build"
 	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
 	"golang.org/x/mod/modfile"
-	"golang.org/x/tools/go/packages"
 )
 
-// maxBuildsPerFile bounds the loads spent on one file. A file's constraint
-// selects the build it belongs to, so the first match usually reads it; the
-// bound is here so a tree whose builds all fail to load cannot turn one file
-// into a load per platform. Reaching it leaves builds untried, so the search
-// reports that it stopped rather than claiming no build reads the file.
-const maxBuildsPerFile = 8
-
-// buildContext is one build of the module: a GOOS/GOARCH pair and the extra
-// build tags that, together, select the files it reads.
-type buildContext struct {
-	goos, goarch string
-	tags         []string
-}
-
-func (c buildContext) key() string {
-	return c.goos + "/" + c.goarch + " tags=" + strings.Join(c.tags, ",")
-}
-
-// selects reports whether the file at path belongs to a package under c.
-func (c buildContext) selects(path string) bool {
-	ctx := build.Default
-	ctx.GOOS, ctx.GOARCH, ctx.BuildTags = c.goos, c.goarch, c.tags
-	ok, err := ctx.MatchFile(filepath.Dir(path), filepath.Base(path))
-	return err == nil && ok
-}
-
-// readBuilds reads the module's files that the build context this run inherited
-// left out, so that every declaration under a build constraint is either in the
-// manifest or an error naming it.
+// refuseConstrainedSpec refuses a file a build constraint selects that declares
+// or contributes to anything the manifest records: a rule, a table, a codec
+// registration or upcaster, a type a stored shape reaches, a marshaler on such a
+// type, or a constant a rule's fields, a table's edges or a stored shape's array
+// length names.
 //
-// A file selected by a build constraint is part of the module's spec: a codec,
-// rule or table declared in one is stored in the ledger on the platform that
-// builds it, so a manifest generated on a host that does not build it would
-// silently under-state the module -- and the same tree would produce a
-// different manifest on each platform. packages.Load reads only the files the
-// inherited build selects, so the extractor reads the rest itself: each file is
-// read in a build that includes it, found by matching its name and build line
-// against every platform the toolchain knows and the extra tags its line names.
-// The builds that read most of the file's package are tried first, since a file
-// that uses a constrained sibling's declaration type-checks only where that
-// sibling is read too.
-func (x *extractor) readBuilds(dir string, patterns []string) {
-	for _, path := range x.unread(dir, patterns) {
-		if x.seen[path] {
+// The manifest states one spec for the whole module and records no build for a
+// rule, a table or a shape, so a declaration one build selects has one meaning
+// per build and the committed file is whichever build generated it: stale on
+// every other host, and read by -base as a change that never happened. The
+// alternative -- reading the other builds and reconciling them -- needs a load
+// per platform, and a value only one side states cannot be recorded at all. So
+// anything a constraint could make differ is refused, with the file, its
+// constraint and the item, and no manifest is written.
+//
+// The files are found without loading another build: the packages' ignored
+// files, the files this build read, and -- for the whole module -- every Go file
+// under dir. The constraint is the file's own name and build line. A constrained
+// file that declares nothing the manifest records is ordinary platform code and
+// is not refused.
+func (x *extractor) refuseConstrainedSpec(dir string, patterns []string) {
+	files := x.specFiles(dir, patterns)
+	// An alias is package-scoped, so a rule or table a constrained file writes
+	// through one declared in a file this build reads is only readable once
+	// the package's aliases are known. Every file is parsed first for that.
+	trees := make(map[string]*ast.File, len(files))
+	parseErrs := make(map[string]error, len(files))
+	aliases := map[string]map[string]typeAlias{}
+	for _, path := range files {
+		f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			parseErrs[path] = err
 			continue
 		}
-		x.readInBuild(dir, path)
+		trees[path] = f
+		key := packageKey(path, f)
+		if aliases[key] == nil {
+			aliases[key] = map[string]typeAlias{}
+		}
+		for name, alias := range fileAliases(f, localImports(f)) {
+			aliases[key][name] = alias
+		}
+	}
+	for _, path := range files {
+		constraint := buildConstraint(path)
+		if fileBuild(path) == "" {
+			if x.seen[path] {
+				continue
+			}
+			// The file states no build constraint of its own, so this build left
+			// it out for a reason the file does not carry -- cgo is off, say. A
+			// host that reads it writes a spec this one would not, so the
+			// difference is an error rather than a shorter manifest.
+			constraint = "absent from this build for a reason the file does not state"
+		}
+		f := trees[path]
+		if f == nil {
+			x.errs = append(x.errs, fmt.Sprintf("%s: %s: cannot be read, so whether it declares a rule, table or stored shape cannot be told: %v", x.rel(path), constraint, parseErrs[path]))
+			continue
+		}
+		items := x.constrainedItems(f, x.packagePathOf(filepath.Dir(path)), strings.HasSuffix(path, "_test.go"), aliases[packageKey(path, f)])
+		slices.Sort(items)
+		for _, item := range slices.Compact(items) {
+			x.errs = append(x.errs, fmt.Sprintf("%s: %s: %s", x.rel(path), constraint, item))
+		}
 	}
 }
 
-// unread lists the files the module has that no load has read: the packages'
-// ignored files, and -- when the whole module was asked for -- every Go file
-// under dir. The second is what catches a package whose files are all
-// constrained out, which disappears from ./... entirely rather than being named
-// in any package's ignored files.
-func (x *extractor) unread(dir string, patterns []string) []string {
-	seen := map[string]bool{}
-	var out []string
-	add := func(path string) {
-		path = filepath.Clean(path)
-		if x.seen[path] || seen[path] {
-			return
-		}
-		seen[path] = true
-		out = append(out, path)
+// packageKey names the package a file is part of: the directory, because a
+// package is one directory's files, and the package clause, because a
+// directory can hold a second package no build includes.
+func packageKey(path string, f *ast.File) string {
+	name := ""
+	if f.Name != nil {
+		name = f.Name.Name
 	}
-	for _, path := range x.ignored {
-		add(path)
+	return filepath.Dir(path) + " " + name
+}
+
+// specFiles lists the Go files the manifest's spec could be declared in: those
+// the loads read, the ones the packages report as ignored by this build, and --
+// when the whole module was asked for -- every Go file under dir, which is what
+// finds a package whose files are all excluded and so appear in no load's
+// ignored list.
+func (x *extractor) specFiles(dir string, patterns []string) []string {
+	files := make([]string, 0, len(x.seen)+len(x.ignored))
+	for path := range x.seen {
+		files = append(files, path)
 	}
+	files = append(files, x.ignored...)
 	if wholeModule(dir, patterns) {
-		files, err := moduleGoFiles(dir)
+		walked, err := moduleGoFiles(dir)
 		if err != nil {
 			x.errs = append(x.errs, err.Error())
-			return out
 		}
-		for _, path := range files {
-			add(path)
+		files = append(files, walked...)
+	}
+	for i, path := range files {
+		files[i] = filepath.Clean(path)
+	}
+	slices.Sort(files)
+	return slices.Compact(files)
+}
+
+// packagePathOf names the package declared in dir: the path a build of the
+// module gave it when one read it, and otherwise the module path joined with
+// the directory's place in it.
+func (x *extractor) packagePathOf(dir string) string {
+	if p, ok := x.dirPkg[dir]; ok {
+		return p
+	}
+	module := modulePath(x.dir)
+	if module == "" {
+		return ""
+	}
+	rel, err := filepath.Rel(x.dir, dir)
+	if err != nil {
+		return ""
+	}
+	if rel == "." {
+		return module
+	}
+	return module + "/" + filepath.ToSlash(rel)
+}
+
+// constrainedItems returns what f declares that the manifest records, named as
+// the error that refuses it should name it. A test file is scanned for rules and
+// tables only: the manifest records those from tests too, while a test's types,
+// codecs and methods are not the module's spec.
+func (x *extractor) constrainedItems(f *ast.File, pkg string, test bool, aliases map[string]typeAlias) []string {
+	local := localImports(f)
+	var items []string
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			switch d.Tok {
+			case token.CONST:
+				items = append(items, x.constItems(d, pkg)...)
+			case token.VAR:
+				items = append(items, x.varItems(d, local, aliases, pkg)...)
+			case token.TYPE:
+				if !test {
+					items = append(items, x.typeItems(d, pkg)...)
+				}
+			}
+		case *ast.FuncDecl:
+			if item := x.methodItem(d, pkg); item != "" && !test {
+				items = append(items, item)
+			}
 		}
 	}
-	slices.Sort(out)
+	if test {
+		return items
+	}
+	return append(items, callItems(f, local)...)
+}
+
+// constItems names the constants the spec reads that d declares.
+func (x *extractor) constItems(d *ast.GenDecl, pkg string) []string {
+	var items []string
+	for _, spec := range d.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		for _, ident := range vs.Names {
+			if what := x.constUses[constKey{pkg: pkg, name: ident.Name}]; len(what) > 0 {
+				items = append(items, fmt.Sprintf("declares constant %s, which %s uses", ident.Name, strings.Join(sortedKeys(what), " and ")))
+			}
+		}
+	}
+	return items
+}
+
+// varItems names the rules and tables d declares.
+func (x *extractor) varItems(d *ast.GenDecl, local map[string]string, aliases map[string]typeAlias, pkg string) []string {
+	var items []string
+	for _, spec := range d.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		for i, ident := range vs.Names {
+			var value ast.Expr
+			if i < len(vs.Values) {
+				value = vs.Values[i]
+			}
+			kind := specKind(vs.Type, local, aliases)
+			if kind == "" {
+				kind = valueKind(value, local, aliases)
+			}
+			switch kind {
+			case "rule":
+				items = append(items, "declares rule "+ident.Name)
+			case "table":
+				items = append(items, "declares table "+pkg+"."+ident.Name)
+			}
+		}
+	}
+	return items
+}
+
+// typeItems names the types d declares that a stored shape reaches.
+func (x *extractor) typeItems(d *ast.GenDecl, pkg string) []string {
+	var items []string
+	for _, spec := range d.Specs {
+		ts, ok := spec.(*ast.TypeSpec)
+		if !ok {
+			continue
+		}
+		if codecs := x.shapeRef[typeKey{pkg: pkg, name: ts.Name.Name}]; len(codecs) > 0 {
+			items = append(items, fmt.Sprintf("declares type %s, which the stored shape of %s reaches", ts.Name.Name, strings.Join(sortedKeys(codecs), ", ")))
+		}
+	}
+	return items
+}
+
+// methodItem names the marshaler d declares on a type a stored shape reaches,
+// or "" when d is not one.
+func (x *extractor) methodItem(d *ast.FuncDecl, pkg string) string {
+	if d.Recv == nil || (d.Name.Name != "MarshalJSON" && d.Name.Name != "MarshalText") {
+		return ""
+	}
+	for _, field := range d.Recv.List {
+		recv := receiverName(field.Type)
+		if codecs := x.shapeRef[typeKey{pkg: pkg, name: recv}]; len(codecs) > 0 {
+			return fmt.Sprintf("declares method %s.%s, which the stored shape of %s depends on", recv, d.Name.Name, strings.Join(sortedKeys(codecs), ", "))
+		}
+	}
+	return ""
+}
+
+// callItems names the codec registrations and upcasters f makes.
+func callItems(f *ast.File, local map[string]string) []string {
+	var items []string
+	ast.Inspect(f, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch {
+		case selectorFrom(call.Fun, local, codecPath, "Register") || dotCall(call.Fun, local, codecPath, "Register"):
+			items = append(items, "declares a codec registration"+registeredName(call))
+		case upcastCall(call.Fun):
+			items = append(items, "declares an upcaster registration"+registeredName(call))
+		}
+		return true
+	})
+	return items
+}
+
+// localImports maps the name a file refers to each import by to its path: the
+// name the file gives it, or the package name, which is the path's last element
+// for the three packages the manifest reads.
+func localImports(f *ast.File) map[string]string {
+	out := make(map[string]string, len(f.Imports))
+	for _, im := range f.Imports {
+		p, err := strconv.Unquote(im.Path.Value)
+		if err != nil {
+			continue
+		}
+		name := path.Base(p)
+		if im.Name != nil {
+			name = im.Name.Name
+		}
+		out[name] = p
+	}
 	return out
+}
+
+// selectorFrom reports whether e is pkg's name, written as a qualified
+// selector through the name the file imports pkg by, with any type arguments
+// of a generic call dropped.
+func selectorFrom(e ast.Expr, local map[string]string, pkg, name string) bool {
+	return selectorIs(unwrapInstantiation(e), local, pkg, name)
+}
+
+// selectorIs reports whether e is a qualified selector through the name the
+// file imports pkg by.
+func selectorIs(e ast.Expr, local map[string]string, pkg, name string) bool {
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != name {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && local[id.Name] == pkg
+}
+
+// dotCall reports whether e is an unqualified name from a package the file
+// dot-imports.
+func dotCall(e ast.Expr, local map[string]string, pkg, name string) bool {
+	id, ok := unwrapInstantiation(e).(*ast.Ident)
+	return ok && id.Name == name && local["."] == pkg
+}
+
+// namedExpr reports whether e names pkg's type, qualified or through a dot
+// import.
+func namedExpr(e ast.Expr, local map[string]string, pkg, name string) bool {
+	return selectorFrom(e, local, pkg, name) || dotCall(e, local, pkg, name)
+}
+
+// valueKind names what a package-level var's value declares: "rule" for a
+// spec.Rule literal, "table" for a direct fsm.New call.
+func valueKind(e ast.Expr, local map[string]string, aliases map[string]typeAlias) string {
+	switch v := e.(type) {
+	case *ast.CompositeLit:
+		return specKind(v.Type, local, aliases)
+	case *ast.CallExpr:
+		if namedExpr(v.Fun, local, fsmPath, "New") {
+			return "table"
+		}
+	}
+	return ""
+}
+
+// specKind names the spec declaration a type expression denotes: "rule" and
+// "table" for spec.Rule and fsm.Table, written directly or through an alias.
+func specKind(e ast.Expr, local map[string]string, aliases map[string]typeAlias) string {
+	switch {
+	case namedExpr(e, local, specPath, "Rule"):
+		return "rule"
+	case namedExpr(e, local, fsmPath, "Table"):
+		return "table"
+	}
+	if id, ok := e.(*ast.Ident); ok {
+		return aliasKind(id.Name, aliases)
+	}
+	return ""
+}
+
+// typeAlias is one package-level `type X = ...`, with the imports of the file
+// that declares it so a qualified type written there can be read from any file
+// of its package.
+
+type typeAlias struct {
+	expr  ast.Expr
+	local map[string]string
+}
+
+// fileAliases maps the type aliases f declares to what they name. An alias
+// keeps the type it denotes -- types.Unalias sees spec.Rule -- so a rule or a
+// table written through one is recorded by the extractor and must be refused
+// here like the direct form.
+func fileAliases(f *ast.File, local map[string]string) map[string]typeAlias {
+	aliases := map[string]typeAlias{}
+	for _, decl := range f.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok || ts.Assign == token.NoPos {
+				continue
+			}
+			aliases[ts.Name.Name] = typeAlias{expr: ts.Type, local: local}
+		}
+	}
+	return aliases
+}
+
+// aliasKind names what a package-level alias denotes, following a chain of
+// aliases through the files that declare it.
+func aliasKind(name string, aliases map[string]typeAlias) string {
+	seen := map[string]bool{}
+	for !seen[name] {
+		seen[name] = true
+		a, ok := aliases[name]
+		if !ok {
+			return ""
+		}
+		if kind := specKind(a.expr, a.local, nil); kind != "" {
+			return kind
+		}
+		id, ok := a.expr.(*ast.Ident)
+		if !ok {
+			return ""
+		}
+		name = id.Name
+	}
+	return ""
+}
+
+// upcastCall reports whether e registers an upcaster: a call to a method named
+// Upcast. The receiver's type is not read here -- the file may import nothing
+// but encoding/json, and a codec's Upcast is the only method of that name in
+// this module's vocabulary -- so a false match costs one refusal a person can
+// see and rename.
+func upcastCall(e ast.Expr) bool {
+	sel, ok := unwrapInstantiation(e).(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "Upcast"
+}
+
+// registeredName returns a codec registration's name argument in parentheses,
+// or "" when it is not a string literal the call states.
+func registeredName(call *ast.CallExpr) string {
+	for i := len(call.Args) - 1; i >= 0; i-- {
+		lit, ok := call.Args[i].(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			continue
+		}
+		if name, err := strconv.Unquote(lit.Value); err == nil {
+			return " (" + name + ")"
+		}
+	}
+	return ""
+}
+
+// unwrapInstantiation drops the type arguments of a generic call, so
+// codec.Register[T] is recognised as the Register call it is.
+func unwrapInstantiation(e ast.Expr) ast.Expr {
+	for {
+		switch x := e.(type) {
+		case *ast.IndexExpr:
+			e = x.X
+		case *ast.IndexListExpr:
+			e = x.X
+		default:
+			return e
+		}
+	}
+}
+
+// receiverName returns the type a method receiver expression names, dropping a
+// pointer and a type parameter list.
+func receiverName(e ast.Expr) string {
+	switch e := e.(type) {
+	case *ast.Ident:
+		return e.Name
+	case *ast.StarExpr:
+		return receiverName(e.X)
+	case *ast.IndexExpr:
+		return receiverName(e.X)
+	case *ast.IndexListExpr:
+		return receiverName(e.X)
+	}
+	return ""
+}
+
+// sortedKeys lists a set's keys in order, so an error naming several is the
+// same on every host.
+func sortedKeys(set map[string]bool) []string {
+	keys := make([]string, 0, len(set))
+	for key := range set {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 // wholeModule reports whether the patterns select the whole module rooted at
@@ -129,346 +497,10 @@ func modulePath(dir string) string {
 	return modfile.ModulePath(data)
 }
 
-// readInBuild reads one file in a build that includes it.
-func (x *extractor) readInBuild(dir, path string) {
-	pkgDir := filepath.Dir(path)
-	rel, err := filepath.Rel(dir, pkgDir)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		x.errs = append(x.errs, fmt.Sprintf("%s is outside %s, so no package pattern reaches it", path, dir))
-		return
-	}
-	pattern := "."
-	if rel != "." {
-		pattern = "./" + filepath.ToSlash(rel)
-	}
-	// A file that declares a package its directory's other files do not shares
-	// no build with them: the go command builds a directory's files as one
-	// package, and keeps such a file out of every build -- the generator behind
-	// //go:build ignore, the tools file in its own package. Hiding the other
-	// package's files is what lets that file be read instead of refused.
-	hide := otherPackage(path)
-	overlay, cleanup, err := hideOverlay(hide)
-	if err != nil {
-		x.errs = append(x.errs, fmt.Sprintf("%s: %v", x.rel(path), err))
-		return
-	}
-	defer cleanup()
-	cgo := importsCgo(path)
-	tried := 0
-	var loadErrs []string
-	for _, ctx := range contexts(path) {
-		if tried == maxBuildsPerFile {
-			x.errs = append(x.errs, searchFailure(x.rel(path), buildConstraint(path), tried, true, loadErrs))
-			return
-		}
-		// A sibling needing the same build has already read this package, or
-		// already failed to; either way that load's errors are this file's.
-		key := ctx.key() + " " + pkgDir
-		if cgo {
-			// A cgo file is read in a build with cgo on, which is not the build
-			// a sibling that does not import "C" is read in.
-			key += " cgo"
-		}
-		if len(hide) > 0 {
-			// Another package's files are hidden from this load, so it stands
-			// apart from the one the directory's own files share.
-			key += " hiding for " + path
-		}
-		if errs, done := x.loaded[key]; done {
-			loadErrs = append(loadErrs, errs...)
-			continue
-		}
-		tried++
-		errs := x.loadBuild(dir, ctx, pattern, overlay, cgo)
-		x.loaded[key] = errs
-		loadErrs = append(loadErrs, errs...)
-		if x.seen[path] {
-			return
-		}
-	}
-	if len(loadErrs) > 0 {
-		x.errs = append(x.errs, searchFailure(x.rel(path), buildConstraint(path), tried, false, loadErrs))
-		return
-	}
-	x.errs = append(x.errs, fmt.Sprintf("%s: %s: no build this tool can load includes the file, so a rule, table or registration declared in it would be missing from the manifest", x.rel(path), buildConstraint(path)))
-}
-
-// searchFailure explains a file the build search could not read. A build that
-// selects the file does include it; the loader's own messages say why it did
-// not type-check there, and carry the file and the symbol it could not resolve
-// where extracting from the partial types the loader reports anyway would
-// record a guess. stopped says the search gave up at maxBuildsPerFile with
-// builds that select the file untried, which has not shown the file to be
-// unreadable, so the error says that rather than naming one build's error as
-// the answer.
-func searchFailure(name, constraint string, tried int, stopped bool, loadErrs []string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s: %s: ", name, constraint)
-	switch {
-	case stopped:
-		fmt.Fprintf(&b, "the search stopped after trying %d builds without one that type-checks the file, and builds that select it were left untried", tried)
-	case len(loadErrs) > 0:
-		b.WriteString("no build this tool can load type-checks the file")
-	default:
-		b.WriteString("no build this tool can load includes the file, so a rule, table or registration declared in it would be missing from the manifest")
-	}
-	if len(loadErrs) > 0 {
-		b.WriteString(":\n  ")
-		b.WriteString(strings.Join(loadErrs, "\n  "))
-	}
-	return b.String()
-}
-
-// loadBuild reads pattern in the build ctx describes and adds what it declares
-// to x. It returns the errors the load reported, which the caller reports
-// against the file that made it try: a build the tool cannot read leaves that
-// file unread, and reporting the loader's message says why. overlay, when set,
-// is a go list flag that removes the files the directory cannot build with.
-// cgo reads a file that imports "C", which no build reads with cgo off: the
-// file needs that build however the host's environment is set, so the load has
-// it on rather than inheriting the setting and silently reading nothing.
-func (x *extractor) loadBuild(dir string, ctx buildContext, pattern, overlay string, cgo bool) []string {
-	cfg := &packages.Config{
-		Mode:  packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes | packages.NeedTypesInfo,
-		Dir:   dir,
-		Tests: true,
-		Env:   append(os.Environ(), "GOOS="+ctx.goos, "GOARCH="+ctx.goarch),
-	}
-	if cgo {
-		cfg.Env = append(cfg.Env, "CGO_ENABLED=1")
-	}
-	if len(ctx.tags) > 0 {
-		cfg.BuildFlags = []string{"-tags=" + strings.Join(ctx.tags, ",")}
-	}
-	if overlay != "" {
-		cfg.BuildFlags = append(cfg.BuildFlags, overlay)
-	}
-	pkgs, err := loadPackages(cfg, pattern)
-	if err != nil {
-		return []string{err.Error()}
-	}
-	x.extract(pkgs)
-	return nil
-}
-
-// otherPackage returns the files in path's directory that declare a package
-// path's does not, when there are any. A directory's non-test files are one
-// package to the go command, so a file whose package clause differs from a
-// sibling's is in no build that includes the sibling: it is the generator kept
-// out of every build by //go:build ignore, or the tools file tagged for go mod
-// tidy in a package of its own. go build ./... and go vet ./... accept the
-// directory, so the module is valid; the file's declarations are still source,
-// so the tool reads it with the ones it cannot be built with hidden rather than
-// refusing the module or dropping what it declares.
-//
-// A test file being read is exempt: package foo_test beside package foo is how
-// the go command spells an external test package, and the two are read in one
-// load. Test files of the other package are hidden like its others, because go
-// list reports a package clash against them too.
-func otherPackage(path string) (hide []string) {
-	pkg, err := packageClause(path)
-	if err != nil || pkg == "" || strings.HasSuffix(filepath.Base(path), "_test.go") {
-		return nil
-	}
-	dir := filepath.Dir(path)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-	for _, e := range entries {
-		sibling := filepath.Join(dir, e.Name())
-		if e.IsDir() || !isGoFile(e.Name()) || sibling == path {
-			continue
-		}
-		if other, err := packageClause(sibling); err == nil && other != pkg {
-			hide = append(hide, sibling)
-		}
-	}
-	return hide
-}
-
 // isGoFile reports whether name is a Go file the go command reads, rather than
 // one it ignores for its name.
 func isGoFile(name string) bool {
 	return strings.HasSuffix(name, ".go") && !strings.HasPrefix(name, "_") && !strings.HasPrefix(name, ".")
-}
-
-// packageClause returns the package name a Go file declares.
-func packageClause(path string) (string, error) {
-	f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.PackageClauseOnly)
-	if err != nil {
-		return "", err
-	}
-	return f.Name.Name, nil
-}
-
-// importsCgo reports whether path imports the pseudo-package "C", which only
-// a cgo-enabled build reads. The import is Go syntax, so reading it needs no
-// type information -- the very information a cgo build is required to produce.
-func importsCgo(path string) bool {
-	f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
-	if err != nil {
-		return false
-	}
-	for _, imp := range f.Imports {
-		if imp.Path != nil && imp.Path.Value == `"C"` {
-			return true
-		}
-	}
-	return false
-}
-
-// hideOverlay writes a go list overlay that removes hide from its directory's
-// build, and returns the flag that applies it and a func removing the file. An
-// empty backing file is how the go command spells a file that does not exist.
-func hideOverlay(hide []string) (flag string, cleanup func(), err error) {
-	if len(hide) == 0 {
-		return "", func() {}, nil
-	}
-	replace := make(map[string]string, len(hide))
-	for _, path := range hide {
-		replace[path] = ""
-	}
-	data, err := json.Marshal(struct {
-		Replace map[string]string
-	}{replace})
-	if err != nil {
-		return "", func() {}, err
-	}
-	f, err := os.CreateTemp("", "cairn-manifest-overlay-*.json")
-	if err != nil {
-		return "", func() {}, err
-	}
-	name := f.Name()
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		os.Remove(name)
-		return "", func() {}, fmt.Errorf("writing the overlay: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(name)
-		return "", func() {}, fmt.Errorf("writing the overlay: %w", err)
-	}
-	return "-overlay=" + name, func() { os.Remove(name) }, nil
-}
-
-// contexts lists the builds that include path, ordered by how much of the
-// file's package they read, and the inherited build first among equals.
-//
-// A constrained file often uses a declaration a sibling declares under another
-// build -- a freebsd-only constant, a linux-only type -- so it type-checks only
-// where that sibling is read too, though its own line names no platform. The
-// build that reads the most of the package is the one it belongs to, so it is
-// tried first rather than spending the search's budget on platforms that happen
-// to select the file alone.
-func contexts(path string) []buildContext {
-	tags := extraTags(path)
-	var out []buildContext
-	for _, pair := range platformPairs() {
-		for _, set := range tagSets(tags) {
-			c := buildContext{goos: pair[0], goarch: pair[1], tags: set}
-			if c.selects(path) {
-				out = append(out, c)
-			}
-		}
-	}
-	mostOfPackageFirst(out, filepath.Dir(path))
-	return out
-}
-
-// mostOfPackageFirst orders builds by how many of dir's Go files they select,
-// stably, so the inherited build keeps its place among builds that read as much
-// of the package as it does.
-func mostOfPackageFirst(builds []buildContext, dir string) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	var files []string
-	for _, e := range entries {
-		if !e.IsDir() && isGoFile(e.Name()) {
-			files = append(files, filepath.Join(dir, e.Name()))
-		}
-	}
-	read := make(map[string]int, len(builds))
-	for _, c := range builds {
-		for _, file := range files {
-			if c.selects(file) {
-				read[c.key()]++
-			}
-		}
-	}
-	slices.SortStableFunc(builds, func(a, b buildContext) int { return read[b.key()] - read[a.key()] })
-}
-
-// tagSets lists every subset of tags, none first, so the search can enable the
-// tags a file's build line requires without inventing ones it does not.
-func tagSets(tags []string) [][]string {
-	sets := [][]string{nil}
-	for i, tag := range tags {
-		if i >= maxSearchTags {
-			break
-		}
-		for _, set := range slices.Clone(sets) {
-			sets = append(sets, append(slices.Clone(set), tag))
-		}
-	}
-	return sets
-}
-
-// maxSearchTags bounds the tags enabled together: a build line naming more than
-// this many is past what the search tries.
-const maxSearchTags = 3
-
-// extraTags lists the build tags, other than a platform's, that path's build
-// line names: "tools" on a tools file, "ignore" on a generator kept out of every
-// build, "pgx" on a feature-tagged one. They are the tags the search must enable
-// for the file to be part of any build at all.
-func extraTags(path string) []string {
-	expr := buildExpr(path)
-	if expr == nil {
-		return nil
-	}
-	var tags []string
-	var walk func(constraint.Expr)
-	walk = func(e constraint.Expr) {
-		switch e := e.(type) {
-		case *constraint.TagExpr:
-			if !isPlatformTag(e.Tag) {
-				tags = append(tags, e.Tag)
-			}
-		case *constraint.NotExpr:
-			walk(e.X)
-		case *constraint.AndExpr:
-			walk(e.X)
-			walk(e.Y)
-		case *constraint.OrExpr:
-			walk(e.X)
-			walk(e.Y)
-		}
-	}
-	walk(expr)
-	slices.Sort(tags)
-	return slices.Compact(tags)
-}
-
-// isPlatformTag reports whether the go command sets tag for the build itself,
-// so enabling it by hand would say nothing about the file.
-func isPlatformTag(tag string) bool {
-	switch tag {
-	case "unix", "cgo", "gc", "gccgo", "boringcrypto", "purego":
-		return true
-	}
-	// A release tag (go1.26) or an architecture feature (amd64.v2).
-	if strings.HasPrefix(tag, "go1.") || strings.Contains(tag, ".") {
-		return true
-	}
-	for _, pair := range platformPairs() {
-		if pair[0] == tag || pair[1] == tag {
-			return true
-		}
-	}
-	return false
 }
 
 // buildConstraint names the constraint that keeps path out of this run's build:
@@ -504,9 +536,7 @@ func buildExpr(path string) constraint.Expr {
 //
 // The constraint is the file's own -- the suffix of its name and its build
 // line -- rather than the context this run read it in, so the same tree records
-// the same membership on every host. A registration that moves from one
-// platform's file to another's is then a change -base can see, where the
-// whole-module list of registrations alone would be identical.
+// the same membership on every host.
 func fileBuild(path string) string {
 	name, line := fileNameExpr(path), buildExpr(path)
 	switch {
@@ -551,31 +581,6 @@ func fileNameExpr(path string) constraint.Expr {
 		return &constraint.TagExpr{Tag: parts[n-1]}
 	}
 	return nil
-}
-
-// parseBuild parses a constraint the manifest records. The manifest writes the
-// expression without the //go:build prefix the go command requires.
-func parseBuild(s string) (constraint.Expr, error) {
-	return constraint.Parse("//go:build " + s)
-}
-
-// orBuilds combines two build constraints for one registration or upcaster
-// version: it is registered in the builds either one selects. An empty
-// constraint selects every build, so it absorbs the other.
-func orBuilds(a, b string) string {
-	if a == "" || b == "" {
-		return ""
-	}
-	if a == b {
-		return a
-	}
-	ax, errA := parseBuild(a)
-	bx, errB := parseBuild(b)
-	if errA != nil || errB != nil {
-		// Both come from fileBuild, which only returns constraints it parsed.
-		return a
-	}
-	return (&constraint.OrExpr{X: ax, Y: bx}).String()
 }
 
 // buildHeader returns the //go:build line in path's header as go/build reads
@@ -778,48 +783,10 @@ func knownPlatformTags() (map[string]bool, map[string]bool) {
 	return knownOS, knownArch
 }
 
-// unixOS lists the GOOS values the go command satisfies the "unix" build tag
-// for. go/build keeps the same table in its internal syslist package, which a
-// module cannot import, so TestBuildTagsMatchTheGoCommand compares this copy
-// with go/build itself.
-var unixOS = map[string]bool{
-	"aix":       true,
-	"android":   true,
-	"darwin":    true,
-	"dragonfly": true,
-	"freebsd":   true,
-	"hurd":      true,
-	"illumos":   true,
-	"ios":       true,
-	"linux":     true,
-	"netbsd":    true,
-	"openbsd":   true,
-	"solaris":   true,
-}
-
-// buildTags lists the tags the go command satisfies for one GOOS/GOARCH pair:
-// the two names, the OS the GOOS implies, and "unix" for a unix-like GOOS.
-// Every other tag a constraint names is free: a build may or may not have it.
-func buildTags(goos, goarch string) map[string]bool {
-	tags := map[string]bool{goos: true, goarch: true}
-	switch goos {
-	case "android":
-		tags["linux"] = true
-	case "ios":
-		tags["darwin"] = true
-	case "illumos":
-		tags["solaris"] = true
-	}
-	if unixOS[goos] {
-		tags["unix"] = true
-	}
-	return tags
-}
-
 // platformPairs lists the GOOS/GOARCH pairs the toolchain can target, the
 // inherited build first. It asks `go tool dist list` rather than carrying its
-// own copy of the list, so a platform added to a later toolchain is searched
-// for rather than refused.
+// own copy of the list, so a platform added to a later toolchain is recognised
+// in a file name rather than missed.
 func platformPairs() [][2]string {
 	pairsOnce.Do(func() {
 		host := [2]string{build.Default.GOOS, build.Default.GOARCH}
