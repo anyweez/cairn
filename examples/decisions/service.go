@@ -122,19 +122,66 @@ func (s *Service) forget(refs ...Ref) {
 	s.Content.discard(refs...)
 }
 
-// recorded stamps the rows a request stored with the seq of the entry that
-// recorded them. That order, not the order the rows were stored in, is what
+// replayTimeout bounds the question send asks after a lost COMMIT response.
+// The caller has already been told its outcome is unknown, so this is not work
+// it is waiting for, and asking must not hold its goroutine open on a
+// connection that may be gone.
+const replayTimeout = 5 * time.Second
+
+// send records msg and stamps every row it stored with the seq of the entry
+// that recorded it. That order, not the order the rows were stored in, is what
 // makes a row the one a decision's current state names; see Content.recorded.
-// It runs only for a message the ledger recorded: a refusal's rows are
-// discarded, and a request whose commit outcome is unknown has no entry to
-// stamp them with.
-func (s *Service) recorded(h ledger.Handled[Result], refs ...Ref) {
-	if h.Duplicate {
-		// Nothing was recorded: the rows this request stored are named by no
-		// entry, so another entry's seq would make them a version they are not.
+//
+// A request is sent under an idempotency key of its own so the ledger can be
+// asked about it after the fact. A request whose COMMIT response was lost is
+// told the outcome is unknown, and the shell keeps the row it stored because an
+// entry may name it (see forgetUnlessRecorded) — but it has no entry to stamp
+// the row with, so release would order that row by when it was stored, which is
+// not the order the ledger recorded the rows of that slot in. Asking again
+// under the same key settles it: the ledger answers from the entry the first
+// attempt recorded, or records the message if it never landed, so the row is
+// ordered by an entry either way. The caller still gets the error saying its own
+// attempt's outcome is unknown.
+func (s *Service) send(ctx context.Context, id string, msg Msg, refs ...Ref) error {
+	key := s.NewID("k-")
+	h, err := s.Register.Handle(ctx, id, msg, ledger.IdempotencyKey(key))
+	if !uncertain(err) {
+		// The key is new, so the ledger answered from an entry only if it was
+		// already used; that entry is not this request's to stamp with.
+		if !h.Duplicate {
+			s.stamp(h.Entry.Seq, refs...)
+		}
+		return err
+	}
+	// The caller may have given up, which is one way the outcome became
+	// unknown, so the question runs detached from its cancellation. The
+	// connection that carried the commit may also still be gone; either way the
+	// answer is best effort, and a row left unstamped is kept and ordered by
+	// when it was stored.
+	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), replayTimeout)
+	defer cancel()
+	settled, _ := s.Register.Handle(settle, id, msg, ledger.IdempotencyKey(key))
+	if settled.Entry.Seq == 0 {
+		return err
+	}
+	if settled.Refusal != nil {
+		// The message is refused in the ledger, an outcome the request's own
+		// attempt never reported. Nothing will read text a refusal names, which
+		// is why a refusal Handle returned leaves none behind either.
+		s.forget(refs...)
+		return err
+	}
+	s.stamp(settled.Entry.Seq, refs...)
+	return err
+}
+
+// stamp orders the rows a request stored by the entry that recorded them. No
+// entry means nothing was recorded, so they keep the order they were stored in.
+func (s *Service) stamp(entry int64, refs ...Ref) {
+	if entry == 0 {
 		return
 	}
-	s.Content.recorded(h.Entry.Seq, refs...)
+	s.Content.recorded(entry, refs...)
 }
 
 // uncertain reports the two ledger errors that leave it open whether the
@@ -193,13 +240,12 @@ func (s *Service) Create(ctx context.Context, by, title string, options ...strin
 		refs = append(refs, ref)
 		seeded[i] = Option{ID: optionID, Title: ref}
 	}
-	h, err := s.Register.Handle(ctx, id, Create{ID: id, By: byID, At: s.Now().UTC(), Title: titleRef, Options: seeded})
+	err = s.send(ctx, id, Create{ID: id, By: byID, At: s.Now().UTC(), Title: titleRef, Options: seeded}, refs...)
 	recorded = mayHaveRecorded(err)
 	if err != nil {
 		s.forgetUnlessRecorded(err, refs...)
 		return id, err
 	}
-	s.recorded(h, refs...)
 	return id, nil
 }
 
@@ -214,13 +260,12 @@ func (s *Service) AddOption(ctx context.Context, id, by, title string) (string, 
 	if err != nil {
 		return option, err
 	}
-	h, err := s.Register.Handle(ctx, id, AddOption{By: byID, Option: Option{ID: option, Title: ref}})
+	err = s.send(ctx, id, AddOption{By: byID, Option: Option{ID: option, Title: ref}}, ref)
 	recorded = mayHaveRecorded(err)
 	if err != nil {
 		s.forgetUnlessRecorded(err, ref)
 		return option, err
 	}
-	s.recorded(h, ref)
 	return option, nil
 }
 
@@ -234,13 +279,12 @@ func (s *Service) SavePosition(ctx context.Context, id, by, option, body string)
 	if err != nil {
 		return err
 	}
-	h, err := s.Register.Handle(ctx, id, SavePosition{By: byID, Option: option, Body: ref})
+	err = s.send(ctx, id, SavePosition{By: byID, Option: option, Body: ref}, ref)
 	recorded = mayHaveRecorded(err)
 	if err != nil {
 		s.forgetUnlessRecorded(err, ref)
 		return err
 	}
-	s.recorded(h, ref)
 	return nil
 }
 
@@ -254,13 +298,12 @@ func (s *Service) RecordOutcome(ctx context.Context, id, by, chosen, rationale s
 	if err != nil {
 		return err
 	}
-	h, err := s.Register.Handle(ctx, id, RecordOutcome{By: byID, At: s.Now().UTC(), Chosen: chosen, Rationale: ref})
+	err = s.send(ctx, id, RecordOutcome{By: byID, At: s.Now().UTC(), Chosen: chosen, Rationale: ref}, ref)
 	recorded = mayHaveRecorded(err)
 	if err != nil {
 		s.forgetUnlessRecorded(err, ref)
 		return err
 	}
-	s.recorded(h, ref)
 	return nil
 }
 
