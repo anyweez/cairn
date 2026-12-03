@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -101,6 +102,33 @@ func TestABatchThatCommittedDespiteAFailedResultSaysSo(t *testing.T) {
 	}
 	if n := rows(); n != 1 {
 		t.Fatalf("the batch's insert is %d rows, want 1: the error does not describe what happened", n)
+	}
+}
+
+// A view's statement can be the one whose result the client fails to read.
+// runGroup passes send's error through viewError so it names the view, and
+// that re-wrap must keep the commit-outcome marker send attached: a caller
+// that reads a recorded message as a rollback replays it, or deletes the data
+// its entry names.
+func TestANamedViewStatementKeepsTheCommitsOutcome(t *testing.T) {
+	t.Parallel()
+	at := Loaded[struct{}]{Stream: Stream{Kind: "counter", ID: "a"}, Seq: 1}
+	failed := &batchError{owner: "qa_view", err: errors.New("connection lost")}
+	for _, tc := range []struct {
+		name    string
+		err     error
+		outcome error
+	}{
+		{"recorded", &recordedError{err: failed}, ErrRecorded},
+		{"unknown", &unknownOutcomeError{err: failed}, ErrUnknownOutcome},
+	} {
+		got := viewError(tc.err, at)
+		if !errors.Is(got, tc.outcome) {
+			t.Fatalf("%s: viewError returned %v, want an error wrapping %v", tc.name, got, tc.outcome)
+		}
+		if !strings.Contains(got.Error(), "view qa_view at counter/a#1") {
+			t.Fatalf("%s: viewError returned %v, want it to name the view", tc.name, got)
+		}
 	}
 }
 

@@ -308,7 +308,10 @@ func (a *Aggregate[S, M, R, Ev, Ef]) record(stream Stream, reqs []*request[M, R]
 				case results != nil && results[i].err != nil:
 					err = results[i].err
 				case results != nil:
-					err = fmt.Errorf("cairn: the message to %s was recorded, but its result could not be returned: panic: %v", stream, p)
+					// The transaction committed before the panic, so the message is
+					// in the ledger. Say so in the class a caller acts on, or it reads
+					// a recorded message as a rollback and replays it.
+					err = &recordedError{err: fmt.Errorf("cairn: returning the result to %s: panic: %v", stream, p)}
 				}
 				deliver(r, result[R]{err: err})
 			}
