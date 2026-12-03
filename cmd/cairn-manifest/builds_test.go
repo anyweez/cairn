@@ -970,6 +970,141 @@ const (
 	}
 }
 
+// A helper can be a method or a dot-imported function as easily as a
+// package-qualified one, and a rule it builds in a constrained file is still
+// that build's rule. The scan follows the receiver's type and the dot-imported
+// package, so neither form is silently accepted.
+func TestAHelperMethodOrDotImportedRuleInAConstrainedFileIsRefused(t *testing.T) {
+	dir := writeModule(t, `module example.com/methodhelper
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"base/base.go": `package base
+
+import "github.com/anyweez/cairn/spec"
+
+type RuleAlias = spec.Rule
+
+type Builder struct{}
+
+func (Builder) MakeRule() RuleAlias { return RuleAlias{} }
+
+func MakeRule() RuleAlias { return RuleAlias{} }
+`,
+		"app/events.go": `package app
+
+import (
+	"github.com/anyweez/cairn/spec"
+
+	"example.com/methodhelper/base"
+)
+
+var CommonRule = spec.Rule{ID: "C1", Kind: spec.Can, Status: spec.Proposed, Statement: "Every build has this one."}
+
+var B = base.Builder{}
+`,
+		"app/rule_other.go": `//go:build !linux
+
+package app
+
+import . "example.com/methodhelper/base"
+
+var MethodRule = B.MakeRule()
+
+var DotRule = MakeRule()
+`,
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: a rule built by a method or a dot-imported helper was omitted from the manifest", goos)
+		}
+		for _, want := range []string{"rule_other.go", "//go:build !linux", "MethodRule", "DotRule"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+}
+
+// A constant declared once per build has one value expression per build, and
+// the recorded value depends on every one of them. Following only the last
+// file read would leave the other build's deeper dependency unrefused.
+func TestAConstantVariantIsFollowedThroughEveryBuild(t *testing.T) {
+	dir := writeModule(t, `module example.com/variantconst
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"rule.go": `package variantconst
+
+import "github.com/anyweez/cairn/spec"
+
+var Open = spec.Rule{ID: "R1", Kind: spec.Can, Status: spec.Proposed, Statement: sentence}
+`,
+		"size.go": `package variantconst
+
+const sentence = derived
+`,
+		"size_linux.go": `//go:build linux
+
+package variantconst
+
+const derived = linuxText
+`,
+		"size_other.go": `//go:build !linux
+
+package variantconst
+
+const derived = otherText
+`,
+		"text_linux.go": `//go:build linux
+
+package variantconst
+
+const linuxText = "opening on linux"
+`,
+		"text_other.go": `//go:build !linux
+
+package variantconst
+
+const otherText = "opening elsewhere"
+`,
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: one build's statement was recorded as the module's rule", goos)
+		}
+		for _, want := range []string{"size_linux.go", "size_other.go", "text_linux.go", "text_other.go"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+}
+
 func mustRepoRoot(t *testing.T) string {
 	t.Helper()
 	root, err := filepath.Abs("../..")

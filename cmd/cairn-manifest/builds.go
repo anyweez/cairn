@@ -333,11 +333,12 @@ type declIndex struct {
 
 // pkgDecls holds one package's declarations, keyed by name.
 type pkgDecls struct {
-	path   string
-	consts map[string]decl
-	vars   map[string]decl
-	types  map[string]decl
-	funcs  map[string]decl
+	path    string
+	consts  map[string][]decl // a name declared once per build has one per file
+	vars    map[string]decl
+	types   map[string]decl
+	funcs   map[string]decl
+	methods map[string]map[string]decl // receiver type name -> method name
 }
 
 // decl is one package-level declaration, with the package and imports of the
@@ -393,8 +394,9 @@ func (i *declIndex) pkg(key string) *pkgDecls {
 	pkg := i.pkgs[key]
 	if pkg == nil {
 		pkg = &pkgDecls{
-			consts: map[string]decl{}, vars: map[string]decl{},
+			consts: map[string][]decl{}, vars: map[string]decl{},
 			types: map[string]decl{}, funcs: map[string]decl{},
+			methods: map[string]map[string]decl{},
 		}
 		i.pkgs[key] = pkg
 	}
@@ -436,10 +438,24 @@ func (i *declIndex) declare(pkg *pkgDecls, key string, f *ast.File, local map[st
 				}
 			}
 		case *ast.FuncDecl:
-			if d.Recv != nil || d.Name == nil || d.Type == nil || d.Type.Results == nil || d.Type.Results.NumFields() != 1 {
+			if d.Name == nil || d.Type == nil || d.Type.Results == nil || d.Type.Results.NumFields() != 1 {
 				continue
 			}
-			pkg.funcs[d.Name.Name] = decl{pkg: key, local: local, typ: d.Type.Results.List[0].Type}
+			result := decl{pkg: key, local: local, typ: d.Type.Results.List[0].Type}
+			if d.Recv == nil {
+				pkg.funcs[d.Name.Name] = result
+				continue
+			}
+			for _, field := range d.Recv.List {
+				recv := receiverName(field.Type)
+				if recv == "" {
+					continue
+				}
+				if pkg.methods[recv] == nil {
+					pkg.methods[recv] = map[string]decl{}
+				}
+				pkg.methods[recv][d.Name.Name] = result
+			}
 		}
 	}
 }
@@ -473,7 +489,7 @@ func (i *declIndex) declareConsts(pkg *pkgDecls, key string, local map[string]st
 			if typ == nil {
 				typ = lastType
 			}
-			pkg.consts[name.Name] = decl{pkg: key, local: local, typ: typ, value: value}
+			pkg.consts[name.Name] = append(pkg.consts[name.Name], decl{pkg: key, local: local, typ: typ, value: value})
 		}
 	}
 }
@@ -518,15 +534,10 @@ func (i *declIndex) specKindIn(pkgKey string, local map[string]string, e ast.Exp
 	case namedExpr(e, local, fsmPath, "Table"):
 		return "table"
 	}
-	key, name, ok := i.resolve(pkgKey, local, e)
+	key, name, ok := i.resolveName(pkgKey, local, e)
 	if !ok {
 		return ""
 	}
-	marked := key + " " + name
-	if seen[marked] {
-		return ""
-	}
-	seen[marked] = true
 	pkg := i.pkgs[key]
 	if pkg == nil {
 		return ""
@@ -535,6 +546,11 @@ func (i *declIndex) specKindIn(pkgKey string, local map[string]string, e ast.Exp
 	if !ok || !d.alias {
 		return ""
 	}
+	marked := d.pkg + " " + name
+	if seen[marked] {
+		return ""
+	}
+	seen[marked] = true
 	return i.specKindIn(d.pkg, d.local, d.typ, seen)
 }
 
@@ -564,7 +580,7 @@ func (i *declIndex) valueKind(pkgKey string, local map[string]string, e ast.Expr
 // varKind names what a package-level var's declared type denotes, for a value
 // that is another var rather than a literal or a call.
 func (i *declIndex) varKind(pkgKey string, local map[string]string, e ast.Expr) string {
-	key, name, ok := i.resolve(pkgKey, local, e)
+	key, name, ok := i.resolveName(pkgKey, local, e)
 	if !ok {
 		return ""
 	}
@@ -579,9 +595,27 @@ func (i *declIndex) varKind(pkgKey string, local map[string]string, e ast.Expr) 
 	return i.specKind(d.pkg, d.local, d.typ)
 }
 
-// funcResult returns the declaration of the function a call names.
+// funcResult returns the declaration of the function or method a call names.
+// A method is followed through its receiver's type, so a rule a helper method
+// builds is classified like one a package-level function builds.
 func (i *declIndex) funcResult(pkgKey string, local map[string]string, fun ast.Expr) (decl, bool) {
-	key, name, ok := i.resolve(pkgKey, local, unwrapInstantiation(fun))
+	fun = unwrapInstantiation(fun)
+	if key, name, ok := i.resolveName(pkgKey, local, fun); ok {
+		if pkg := i.pkgs[key]; pkg != nil {
+			if d, ok := pkg.funcs[name]; ok {
+				return d, true
+			}
+		}
+	}
+	sel, ok := fun.(*ast.SelectorExpr)
+	if !ok {
+		return decl{}, false
+	}
+	if _, imported := i.importKey(local, sel.X); imported {
+		// A package's function, already looked up above.
+		return decl{}, false
+	}
+	key, name, ok := i.receiverType(pkgKey, local, sel.X)
 	if !ok {
 		return decl{}, false
 	}
@@ -589,8 +623,163 @@ func (i *declIndex) funcResult(pkgKey string, local map[string]string, fun ast.E
 	if pkg == nil {
 		return decl{}, false
 	}
-	d, ok := pkg.funcs[name]
+	d, ok := pkg.methods[name][sel.Sel.Name]
 	return d, ok
+}
+
+// receiverType names the type a method selector's receiver has: a package-level
+// var's declared type, a call's result type, a composite literal's type, or a
+// type name written for a method expression.
+func (i *declIndex) receiverType(pkgKey string, local map[string]string, e ast.Expr) (string, string, bool) {
+	switch v := e.(type) {
+	case *ast.CallExpr:
+		d, ok := i.funcResult(pkgKey, local, v.Fun)
+		if !ok {
+			return "", "", false
+		}
+		return i.namedType(d.pkg, d.local, d.typ)
+	case *ast.CompositeLit:
+		return i.namedType(pkgKey, local, v.Type)
+	}
+	key, name, ok := i.resolveName(pkgKey, local, e)
+	if !ok {
+		return "", "", false
+	}
+	pkg := i.pkgs[key]
+	if pkg == nil {
+		return "", "", false
+	}
+	if d, ok := pkg.vars[name]; ok {
+		if d.typ != nil {
+			return i.namedType(d.pkg, d.local, d.typ)
+		}
+		// A var written without a type takes it from its initializer.
+		switch v := d.value.(type) {
+		case *ast.CallExpr:
+			return i.receiverType(d.pkg, d.local, v)
+		case *ast.CompositeLit:
+			return i.namedType(d.pkg, d.local, v.Type)
+		}
+		return "", "", false
+	}
+	if d, ok := pkg.types[name]; ok {
+		return i.namedType(d.pkg, d.local, d.typ)
+	}
+	return "", "", false
+}
+
+// namedType names the type a type expression denotes, following an alias chain
+// and dropping a pointer or type arguments, so a method is found on the type
+// that declares it.
+func (i *declIndex) namedType(pkgKey string, local map[string]string, e ast.Expr) (string, string, bool) {
+	seen := map[string]bool{}
+	for {
+		e = unwrapType(e)
+		if e == nil {
+			return "", "", false
+		}
+		key, name, ok := i.resolveName(pkgKey, local, e)
+		if !ok {
+			return "", "", false
+		}
+		pkg := i.pkgs[key]
+		if pkg == nil {
+			return "", "", false
+		}
+		d, ok := pkg.types[name]
+		if !ok {
+			return "", "", false
+		}
+		if !d.alias {
+			return key, name, true
+		}
+		marked := d.pkg + " " + name
+		if seen[marked] {
+			return "", "", false
+		}
+		seen[marked] = true
+		pkgKey, local, e = d.pkg, d.local, d.typ
+	}
+}
+
+// resolveName resolves e like resolve, and falls back to the file's
+// dot-imported package when an unqualified name is not declared locally.
+func (i *declIndex) resolveName(pkgKey string, local map[string]string, e ast.Expr) (string, string, bool) {
+	key, name, ok := i.resolve(pkgKey, local, e)
+	if !ok {
+		return "", "", false
+	}
+	if pkg := i.pkgs[key]; pkg != nil && pkg.declares(name) {
+		return key, name, true
+	}
+	if _, ok := e.(*ast.Ident); ok {
+		if dot, ok := i.dotKey(local); ok {
+			if pkg := i.pkgs[dot]; pkg != nil && pkg.declares(name) {
+				return dot, name, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+// importKey names the package a qualifier refers to, and reports whether it is
+// an import at all rather than a var or a type.
+func (i *declIndex) importKey(local map[string]string, e ast.Expr) (string, bool) {
+	id, ok := e.(*ast.Ident)
+	if !ok {
+		return "", false
+	}
+	path, ok := local[id.Name]
+	if !ok {
+		return "", false
+	}
+	key, ok := i.byPath[path]
+	return key, ok
+}
+
+// dotKey names the package a file dot-imports, if any.
+func (i *declIndex) dotKey(local map[string]string) (string, bool) {
+	path, ok := local["."]
+	if !ok {
+		return "", false
+	}
+	key, ok := i.byPath[path]
+	return key, ok
+}
+
+// declares reports whether the package has a package-level name. Names are
+// unique across consts, vars, types and funcs, so one check answers for all.
+func (p *pkgDecls) declares(name string) bool {
+	if len(p.consts[name]) > 0 {
+		return true
+	}
+	if _, ok := p.vars[name]; ok {
+		return true
+	}
+	if _, ok := p.types[name]; ok {
+		return true
+	}
+	_, ok := p.funcs[name]
+	return ok
+}
+
+// unwrapType drops a pointer, parentheses and type arguments from a type
+// expression, so a method is found on the named type the caller wrote.
+func unwrapType(e ast.Expr) ast.Expr {
+	for {
+		switch v := e.(type) {
+		case *ast.StarExpr:
+			e = v.X
+		case *ast.ParenExpr:
+			e = v.X
+		case *ast.IndexExpr:
+			e = v.X
+		case *ast.IndexListExpr:
+			e = v.X
+		default:
+			return e
+		}
+	}
 }
 
 // constDeps names the constants one constant's value expression reads, in its
@@ -605,21 +794,16 @@ func (i *declIndex) constDeps(c constKey) []constKey {
 	if pkg == nil {
 		return nil
 	}
-	d, ok := pkg.consts[c.name]
-	if !ok || d.value == nil {
+	decls, ok := pkg.consts[c.name]
+	if !ok {
 		return nil
 	}
 	var deps []constKey
 	seen := map[string]bool{}
-	add := func(pkgKey, name string) {
-		target := i.pkgs[pkgKey]
-		if target == nil || target.path == "" {
+	add := func(next constKey, ok bool) {
+		if !ok {
 			return
 		}
-		if _, ok := target.consts[name]; !ok {
-			return
-		}
-		next := constKey{pkg: target.path, name: name}
 		marked := next.pkg + " " + next.name
 		if seen[marked] {
 			return
@@ -627,23 +811,44 @@ func (i *declIndex) constDeps(c constKey) []constKey {
 		seen[marked] = true
 		deps = append(deps, next)
 	}
-	ast.Inspect(d.value, func(n ast.Node) bool {
-		switch v := n.(type) {
-		case *ast.SelectorExpr:
-			if pkgKey, name, ok := i.resolve(d.pkg, d.local, v); ok {
-				add(pkgKey, name)
-			}
-			// The halves of a qualified name are one declaration, so the
-			// selector's own identifiers are not read again.
-			return false
-		case *ast.Ident:
-			if pkgKey, name, ok := i.resolve(d.pkg, d.local, v); ok {
-				add(pkgKey, name)
-			}
+	// A name declared once per build has one expression per build, and the
+	// value depends on every declaration any build could select, so all of
+	// them are followed.
+	for _, d := range decls {
+		if d.value == nil {
+			continue
 		}
-		return true
-	})
+		ast.Inspect(d.value, func(n ast.Node) bool {
+			switch v := n.(type) {
+			case *ast.SelectorExpr:
+				add(i.constNamed(d.pkg, d.local, v))
+				// The halves of a qualified name are one declaration, so the
+				// selector's own identifiers are not read again.
+				return false
+			case *ast.Ident:
+				add(i.constNamed(d.pkg, d.local, v))
+			}
+			return true
+		})
+	}
 	return deps
+}
+
+// constNamed names the constant an expression refers to, in its own package,
+// through an import or through a dot-imported package.
+func (i *declIndex) constNamed(pkgKey string, local map[string]string, e ast.Expr) (constKey, bool) {
+	key, name, ok := i.resolveName(pkgKey, local, e)
+	if !ok {
+		return constKey{}, false
+	}
+	pkg := i.pkgs[key]
+	if pkg == nil || pkg.path == "" {
+		return constKey{}, false
+	}
+	if len(pkg.consts[name]) == 0 {
+		return constKey{}, false
+	}
+	return constKey{pkg: pkg.path, name: name}, true
 }
 
 // followConsts records, for every constant the spec already reads, the
