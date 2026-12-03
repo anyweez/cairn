@@ -69,12 +69,12 @@ type Machine[S, M, R, Ev, Ef any] struct {
 	// Codecs, when given, are round-tripped on every message, accepted result,
 	// event and effect. A nil codec in the set is not checked. Decide, Evolve,
 	// the laws and the models are handed the values the codec stores — the
-	// message, each event in its own envelope, and the accepted result, each
-	// encoded and decoded back — so a codec that changes a value is judged as
-	// the ledger judges it, not against a state no stream reaches. A message the
-	// decider refused is not round-tripped when the codec cannot store it: the
-	// ledger answers the refusal without writing an entry, so the message never
-	// has to survive a codec.
+	// message, each event in its own envelope, each effect, and the accepted
+	// result, each encoded and decoded back — so a codec that changes a value is
+	// judged as the ledger judges it, not against a state no stream reaches. A
+	// message the decider refused is not round-tripped when the codec cannot
+	// store it: the ledger answers the refusal without writing an entry, so the
+	// message never has to survive a codec.
 	Codecs *codec.Set[M, R, Ev, Ef]
 
 	// Snapshots says the state is persisted as JSON, so it must round-trip.
@@ -306,12 +306,12 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 
 		m.checkCodecs(j, msg, decision)
 
-		// The ledger stores the accepted result and each event in its own
-		// envelope and hands the decoded values back, so a law or a model is
-		// judged on a transition a stream can produce: the result a caller
-		// receives and the events the stream stores and reloads. The events are
-		// decoded afresh here, not shared with the fold above, so a fold's write
-		// cannot reach a law or the replay.
+		// The ledger stores the accepted result, each event and each effect in
+		// its own envelope and hands the decoded values back, so a law or a model
+		// is judged on a transition a stream can produce: the result a caller
+		// receives, the events the stream stores and reloads, and the effects the
+		// outbox delivers. The events are decoded afresh here, not shared with
+		// the fold above, so a fold's write cannot reach a law or the replay.
 		stored := m.storedDecision(decision)
 		tr := spec.Transition[S, M, R, Ev, Ef]{Before: state, Msg: on, Decision: stored, After: after}
 		for _, l := range m.Laws {
@@ -412,21 +412,44 @@ func (m Machine[S, M, R, Ev, Ef]) storedMessage(msg M) M {
 }
 
 // storedDecision is the decision as the ledger records and returns it: an
-// accepted result decoded back from the envelope the entry stores, and each
-// event decoded back from its own envelope. A refusal stores no result, so the
-// zero R is what a caller receives for it. A value the codec cannot store is
-// copied as Decide produced it, so the run goes on and D6 reports the one that
-// cannot be stored.
+// accepted result decoded back from the envelope the entry stores, each event
+// decoded back from its own envelope, and each effect as the outbox stores and
+// delivers it. A refusal stores no result, so the zero R is what a caller
+// receives for it, and its text is the text the ledger rewrites and returns. A
+// value the codec cannot store is copied as Decide produced it, so the run goes
+// on and D6 reports the one that cannot be stored.
 func (m Machine[S, M, R, Ev, Ef]) storedDecision(d cairn.Decision[R, Ev, Ef]) cairn.Decision[R, Ev, Ef] {
 	stored := d
 	if d.Refused() {
 		var zero R
 		stored.Result = zero
+		stored.Refusal = storedRefusal(d.Refusal)
 		return stored
 	}
 	stored.Result = m.storedResult(d.Result)
 	stored.Events = m.storedEvents(d.Events)
+	stored.Effects = m.storedEffects(d.Effects)
 	return stored
+}
+
+// storedRefusal is the refusal a caller receives for an entry the ledger
+// records: json.Marshal rewrites text that is not valid UTF-8 to U+FFFD, and
+// the ledger stores and returns that rewritten text. A refusal the ledger
+// answers without recording — an unstorable code, or a NUL in its message — is
+// returned as the decider made it, so it is left alone.
+func storedRefusal(r *cairn.Refusal) *cairn.Refusal {
+	if r == nil || !cairn.StorableText(r.Code) || strings.ContainsRune(r.Message, 0) {
+		return r
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		return r
+	}
+	out := &cairn.Refusal{}
+	if err := json.Unmarshal(data, out); err != nil {
+		return r
+	}
+	return out
 }
 
 // storedResult is the result the ledger returns: the value decoded back from
@@ -454,9 +477,25 @@ func (m Machine[S, M, R, Ev, Ef]) storedEvents(decided []Ev) []Ev {
 	if m.Codecs != nil {
 		c = m.Codecs.Events
 	}
-	out := make([]Ev, len(decided))
+	return storedValues(c, decided)
+}
+
+// storedEffects is the decision's effects as the outbox stores and delivers
+// them: each encoded into its own envelope and decoded back, so a law reads
+// the effect a dispatcher receives. An effect the codec cannot store is copied
+// as Decide produced it, so the run goes on and D6 reports it.
+func (m Machine[S, M, R, Ev, Ef]) storedEffects(decided []Ef) []Ef {
+	var c *codec.Codec[Ef]
+	if m.Codecs != nil {
+		c = m.Codecs.Effects
+	}
+	return storedValues(c, decided)
+}
+
+func storedValues[T any](c *codec.Codec[T], decided []T) []T {
+	out := make([]T, len(decided))
 	for i, e := range decided {
-		stored, ok := guard(func() Ev { v, _ := storedAs(c, e); return v })
+		stored, ok := guard(func() T { v, _ := storedAs(c, e); return v })
 		if !ok {
 			out[i] = clone(e)
 			continue
