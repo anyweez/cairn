@@ -42,12 +42,11 @@ import (
 // is not refused.
 func (x *extractor) refuseConstrainedSpec(dir string, patterns []string) {
 	files := x.specFiles(dir, patterns)
-	// An alias is package-scoped, so a rule or table a constrained file writes
-	// through one declared in a file this build reads is only readable once
-	// the package's aliases are known. Every file is parsed first for that.
+	// A name is only meaningful beside the declarations it reads, so every
+	// file is parsed before any is refused: an alias, a helper's result type or
+	// a constant's value can live in a sibling file or another package.
 	trees := make(map[string]*ast.File, len(files))
 	parseErrs := make(map[string]error, len(files))
-	aliases := map[string]map[string]typeAlias{}
 	for _, path := range files {
 		f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
 		if err != nil {
@@ -55,14 +54,12 @@ func (x *extractor) refuseConstrainedSpec(dir string, patterns []string) {
 			continue
 		}
 		trees[path] = f
-		key := packageKey(path, f)
-		if aliases[key] == nil {
-			aliases[key] = map[string]typeAlias{}
-		}
-		for name, alias := range fileAliases(f, localImports(f)) {
-			aliases[key][name] = alias
-		}
 	}
+	idx := x.declIndex(files, trees)
+	// A stored shape's array length can name a constant computed from another
+	// constant, and a build can select that one; the recorded use names only the
+	// first, so it is followed to every constant in the expression.
+	x.followConsts(idx)
 	for _, path := range files {
 		constraint := buildConstraint(path)
 		if fileBuild(path) == "" {
@@ -80,7 +77,7 @@ func (x *extractor) refuseConstrainedSpec(dir string, patterns []string) {
 			x.errs = append(x.errs, fmt.Sprintf("%s: %s: cannot be read, so whether it declares a rule, table or stored shape cannot be told: %v", x.rel(path), constraint, parseErrs[path]))
 			continue
 		}
-		items := x.constrainedItems(f, x.packagePathOf(filepath.Dir(path)), strings.HasSuffix(path, "_test.go"), aliases[packageKey(path, f)])
+		items := x.constrainedItems(f, x.packagePathOf(filepath.Dir(path)), strings.HasSuffix(path, "_test.go"), idx, packageKey(path, f))
 		slices.Sort(items)
 		for _, item := range slices.Compact(items) {
 			x.errs = append(x.errs, fmt.Sprintf("%s: %s: %s", x.rel(path), constraint, item))
@@ -149,7 +146,7 @@ func (x *extractor) packagePathOf(dir string) string {
 // the error that refuses it should name it. A test file is scanned for rules and
 // tables only: the manifest records those from tests too, while a test's types,
 // codecs and methods are not the module's spec.
-func (x *extractor) constrainedItems(f *ast.File, pkg string, test bool, aliases map[string]typeAlias) []string {
+func (x *extractor) constrainedItems(f *ast.File, pkg string, test bool, idx *declIndex, pkgKey string) []string {
 	local := localImports(f)
 	var items []string
 	for _, decl := range f.Decls {
@@ -159,7 +156,7 @@ func (x *extractor) constrainedItems(f *ast.File, pkg string, test bool, aliases
 			case token.CONST:
 				items = append(items, x.constItems(d, pkg)...)
 			case token.VAR:
-				items = append(items, x.varItems(d, local, aliases, pkg)...)
+				items = append(items, x.varItems(d, local, idx, pkgKey, pkg)...)
 			case token.TYPE:
 				if !test {
 					items = append(items, x.typeItems(d, pkg)...)
@@ -195,7 +192,7 @@ func (x *extractor) constItems(d *ast.GenDecl, pkg string) []string {
 }
 
 // varItems names the rules and tables d declares.
-func (x *extractor) varItems(d *ast.GenDecl, local map[string]string, aliases map[string]typeAlias, pkg string) []string {
+func (x *extractor) varItems(d *ast.GenDecl, local map[string]string, idx *declIndex, pkgKey, pkg string) []string {
 	var items []string
 	for _, spec := range d.Specs {
 		vs, ok := spec.(*ast.ValueSpec)
@@ -206,10 +203,12 @@ func (x *extractor) varItems(d *ast.GenDecl, local map[string]string, aliases ma
 			var value ast.Expr
 			if i < len(vs.Values) {
 				value = vs.Values[i]
+			} else if len(vs.Values) == 1 {
+				value = vs.Values[0]
 			}
-			kind := specKind(vs.Type, local, aliases)
+			kind := idx.specKind(pkgKey, local, vs.Type)
 			if kind == "" {
-				kind = valueKind(value, local, aliases)
+				kind = idx.valueKind(pkgKey, local, value)
 			}
 			switch kind {
 			case "rule":
@@ -321,86 +320,363 @@ func namedExpr(e ast.Expr, local map[string]string, pkg, name string) bool {
 	return selectorFrom(e, local, pkg, name) || dotCall(e, local, pkg, name)
 }
 
-// valueKind names what a package-level var's value declares: "rule" for a
-// spec.Rule literal, "table" for a direct fsm.New call.
-func valueKind(e ast.Expr, local map[string]string, aliases map[string]typeAlias) string {
-	switch v := e.(type) {
-	case *ast.CompositeLit:
-		return specKind(v.Type, local, aliases)
-	case *ast.CallExpr:
-		if namedExpr(v.Fun, local, fsmPath, "New") {
-			return "table"
-		}
-	}
-	return ""
+// declIndex indexes the package-level declarations of every file the
+// constrained-file scan reads, so a name a recorded value rests on resolves to
+// the declaration it names: in the same file, a sibling file, or another
+// package of the module. It is built from trees the scan already parses and is
+// not type-checked, because the file a build selected is exactly the one the
+// load did not read.
+type declIndex struct {
+	pkgs   map[string]*pkgDecls
+	byPath map[string]string
 }
 
-// specKind names the spec declaration a type expression denotes: "rule" and
-// "table" for spec.Rule and fsm.Table, written directly or through an alias.
-func specKind(e ast.Expr, local map[string]string, aliases map[string]typeAlias) string {
+// pkgDecls holds one package's declarations, keyed by name.
+type pkgDecls struct {
+	path   string
+	consts map[string]decl
+	vars   map[string]decl
+	types  map[string]decl
+	funcs  map[string]decl
+}
+
+// decl is one package-level declaration, with the package and imports of the
+// file that writes it so the expressions in it are read where they were
+// written.
+type decl struct {
+	pkg   string
+	local map[string]string
+	typ   ast.Expr // a var's or function result's declared type, or a type's body
+	value ast.Expr // a constant's value, or a var's initializer
+	alias bool     // the type declaration writes `type X = ...`
+}
+
+// declIndex builds the declaration index for the parsed trees. A file that did
+// not parse contributes nothing; it is refused by the scan itself.
+func (x *extractor) declIndex(files []string, trees map[string]*ast.File) *declIndex {
+	idx := &declIndex{pkgs: map[string]*pkgDecls{}, byPath: map[string]string{}}
+	for _, path := range files {
+		f := trees[path]
+		if f == nil {
+			continue
+		}
+		key := packageKey(path, f)
+		pkg := idx.pkg(key)
+		if pkg.path == "" {
+			pkg.path = x.importPathOf(path, f)
+		}
+		if pkg.path != "" {
+			if _, ok := idx.byPath[pkg.path]; !ok {
+				idx.byPath[pkg.path] = key
+			}
+		}
+		idx.declare(pkg, key, f, localImports(f))
+	}
+	return idx
+}
+
+// importPathOf names the package a file is imported by, including the _test
+// suffix of a package declared only by external test files.
+func (x *extractor) importPathOf(path string, f *ast.File) string {
+	p := x.packagePathOf(filepath.Dir(path))
+	if p == "" {
+		return ""
+	}
+	if f.Name != nil && strings.HasSuffix(f.Name.Name, "_test") && !strings.HasSuffix(p, "_test") {
+		return p + "_test"
+	}
+	return p
+}
+
+// pkg returns the declarations for key, creating them when absent.
+func (i *declIndex) pkg(key string) *pkgDecls {
+	pkg := i.pkgs[key]
+	if pkg == nil {
+		pkg = &pkgDecls{
+			consts: map[string]decl{}, vars: map[string]decl{},
+			types: map[string]decl{}, funcs: map[string]decl{},
+		}
+		i.pkgs[key] = pkg
+	}
+	return pkg
+}
+
+// declare adds f's package-level declarations to pkg.
+func (i *declIndex) declare(pkg *pkgDecls, key string, f *ast.File, local map[string]string) {
+	for _, node := range f.Decls {
+		switch d := node.(type) {
+		case *ast.GenDecl:
+			switch d.Tok {
+			case token.CONST:
+				i.declareConsts(pkg, key, local, d)
+			case token.VAR:
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for n, name := range vs.Names {
+						var value ast.Expr
+						switch {
+						case n < len(vs.Values):
+							value = vs.Values[n]
+						case len(vs.Values) == 1:
+							value = vs.Values[0]
+						}
+						pkg.vars[name.Name] = decl{pkg: key, local: local, typ: vs.Type, value: value}
+					}
+				}
+			case token.TYPE:
+				for _, spec := range d.Specs {
+					ts, ok := spec.(*ast.TypeSpec)
+					if !ok {
+						continue
+					}
+					pkg.types[ts.Name.Name] = decl{pkg: key, local: local, typ: ts.Type, alias: ts.Assign != token.NoPos}
+				}
+			}
+		case *ast.FuncDecl:
+			if d.Recv != nil || d.Name == nil || d.Type == nil || d.Type.Results == nil || d.Type.Results.NumFields() != 1 {
+				continue
+			}
+			pkg.funcs[d.Name.Name] = decl{pkg: key, local: local, typ: d.Type.Results.List[0].Type}
+		}
+	}
+}
+
+// declareConsts adds a const group's names, carrying a repeated expression and
+// type forward as the language does: `const ( A = base; B )` gives B base's
+// expression, which is what names the declaration B depends on.
+func (i *declIndex) declareConsts(pkg *pkgDecls, key string, local map[string]string, d *ast.GenDecl) {
+	var lastValues []ast.Expr
+	var lastType ast.Expr
+	for _, spec := range d.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		if len(vs.Values) > 0 {
+			lastValues = vs.Values
+		}
+		if vs.Type != nil {
+			lastType = vs.Type
+		}
+		for n, name := range vs.Names {
+			var value ast.Expr
+			switch {
+			case n < len(vs.Values):
+				value = vs.Values[n]
+			case n < len(lastValues):
+				value = lastValues[n]
+			}
+			typ := vs.Type
+			if typ == nil {
+				typ = lastType
+			}
+			pkg.consts[name.Name] = decl{pkg: key, local: local, typ: typ, value: value}
+		}
+	}
+}
+
+// resolve names the package and declaration an expression refers to: an
+// unqualified name in its own package, or a selector through the name its file
+// imports another package by.
+func (i *declIndex) resolve(pkgKey string, local map[string]string, e ast.Expr) (string, string, bool) {
+	switch v := e.(type) {
+	case *ast.Ident:
+		return pkgKey, v.Name, pkgKey != ""
+	case *ast.SelectorExpr:
+		id, ok := v.X.(*ast.Ident)
+		if !ok {
+			return "", "", false
+		}
+		path, ok := local[id.Name]
+		if !ok {
+			return "", "", false
+		}
+		key, ok := i.byPath[path]
+		if !ok {
+			return "", "", false
+		}
+		return key, v.Sel.Name, true
+	}
+	return "", "", false
+}
+
+// specKind names the spec declaration a type expression denotes: "rule" for
+// spec.Rule and "table" for fsm.Table, written directly or through an alias in
+// this package or another.
+func (i *declIndex) specKind(pkgKey string, local map[string]string, e ast.Expr) string {
+	return i.specKindIn(pkgKey, local, e, map[string]bool{})
+}
+
+func (i *declIndex) specKindIn(pkgKey string, local map[string]string, e ast.Expr, seen map[string]bool) string {
+	e = unwrapInstantiation(e)
 	switch {
 	case namedExpr(e, local, specPath, "Rule"):
 		return "rule"
 	case namedExpr(e, local, fsmPath, "Table"):
 		return "table"
 	}
-	if id, ok := e.(*ast.Ident); ok {
-		return aliasKind(id.Name, aliases)
+	key, name, ok := i.resolve(pkgKey, local, e)
+	if !ok {
+		return ""
+	}
+	marked := key + " " + name
+	if seen[marked] {
+		return ""
+	}
+	seen[marked] = true
+	pkg := i.pkgs[key]
+	if pkg == nil {
+		return ""
+	}
+	d, ok := pkg.types[name]
+	if !ok || !d.alias {
+		return ""
+	}
+	return i.specKindIn(d.pkg, d.local, d.typ, seen)
+}
+
+// valueKind names what a package-level var's value declares: "rule" for a
+// spec.Rule literal, a var of that type or a call whose declaration returns
+// one, and "table" for a direct fsm.New call or a call whose declaration
+// returns an fsm.Table.
+func (i *declIndex) valueKind(pkgKey string, local map[string]string, e ast.Expr) string {
+	switch v := e.(type) {
+	case *ast.CompositeLit:
+		return i.specKind(pkgKey, local, v.Type)
+	case *ast.CallExpr:
+		if namedExpr(v.Fun, local, fsmPath, "New") {
+			return "table"
+		}
+		if d, ok := i.funcResult(pkgKey, local, v.Fun); ok {
+			return i.specKind(d.pkg, d.local, d.typ)
+		}
+	case *ast.Ident:
+		return i.varKind(pkgKey, local, v)
+	case *ast.SelectorExpr:
+		return i.varKind(pkgKey, local, v)
 	}
 	return ""
 }
 
-// typeAlias is one package-level `type X = ...`, with the imports of the file
-// that declares it so a qualified type written there can be read from any file
-// of its package.
-
-type typeAlias struct {
-	expr  ast.Expr
-	local map[string]string
-}
-
-// fileAliases maps the type aliases f declares to what they name. An alias
-// keeps the type it denotes -- types.Unalias sees spec.Rule -- so a rule or a
-// table written through one is recorded by the extractor and must be refused
-// here like the direct form.
-func fileAliases(f *ast.File, local map[string]string) map[string]typeAlias {
-	aliases := map[string]typeAlias{}
-	for _, decl := range f.Decls {
-		gen, ok := decl.(*ast.GenDecl)
-		if !ok || gen.Tok != token.TYPE {
-			continue
-		}
-		for _, spec := range gen.Specs {
-			ts, ok := spec.(*ast.TypeSpec)
-			if !ok || ts.Assign == token.NoPos {
-				continue
-			}
-			aliases[ts.Name.Name] = typeAlias{expr: ts.Type, local: local}
-		}
+// varKind names what a package-level var's declared type denotes, for a value
+// that is another var rather than a literal or a call.
+func (i *declIndex) varKind(pkgKey string, local map[string]string, e ast.Expr) string {
+	key, name, ok := i.resolve(pkgKey, local, e)
+	if !ok {
+		return ""
 	}
-	return aliases
+	pkg := i.pkgs[key]
+	if pkg == nil {
+		return ""
+	}
+	d, ok := pkg.vars[name]
+	if !ok {
+		return ""
+	}
+	return i.specKind(d.pkg, d.local, d.typ)
 }
 
-// aliasKind names what a package-level alias denotes, following a chain of
-// aliases through the files that declare it.
-func aliasKind(name string, aliases map[string]typeAlias) string {
+// funcResult returns the declaration of the function a call names.
+func (i *declIndex) funcResult(pkgKey string, local map[string]string, fun ast.Expr) (decl, bool) {
+	key, name, ok := i.resolve(pkgKey, local, unwrapInstantiation(fun))
+	if !ok {
+		return decl{}, false
+	}
+	pkg := i.pkgs[key]
+	if pkg == nil {
+		return decl{}, false
+	}
+	d, ok := pkg.funcs[name]
+	return d, ok
+}
+
+// constDeps names the constants one constant's value expression reads, in its
+// own package or through an import. It is one level: the caller follows each
+// result until nothing new is reached.
+func (i *declIndex) constDeps(c constKey) []constKey {
+	key, ok := i.byPath[c.pkg]
+	if !ok {
+		return nil
+	}
+	pkg := i.pkgs[key]
+	if pkg == nil {
+		return nil
+	}
+	d, ok := pkg.consts[c.name]
+	if !ok || d.value == nil {
+		return nil
+	}
+	var deps []constKey
 	seen := map[string]bool{}
-	for !seen[name] {
-		seen[name] = true
-		a, ok := aliases[name]
-		if !ok {
-			return ""
+	add := func(pkgKey, name string) {
+		target := i.pkgs[pkgKey]
+		if target == nil || target.path == "" {
+			return
 		}
-		if kind := specKind(a.expr, a.local, nil); kind != "" {
-			return kind
+		if _, ok := target.consts[name]; !ok {
+			return
 		}
-		id, ok := a.expr.(*ast.Ident)
-		if !ok {
-			return ""
+		next := constKey{pkg: target.path, name: name}
+		marked := next.pkg + " " + next.name
+		if seen[marked] {
+			return
 		}
-		name = id.Name
+		seen[marked] = true
+		deps = append(deps, next)
 	}
-	return ""
+	ast.Inspect(d.value, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.SelectorExpr:
+			if pkgKey, name, ok := i.resolve(d.pkg, d.local, v); ok {
+				add(pkgKey, name)
+			}
+			// The halves of a qualified name are one declaration, so the
+			// selector's own identifiers are not read again.
+			return false
+		case *ast.Ident:
+			if pkgKey, name, ok := i.resolve(d.pkg, d.local, v); ok {
+				add(pkgKey, name)
+			}
+		}
+		return true
+	})
+	return deps
+}
+
+// followConsts records, for every constant the spec already reads, the
+// constants its value is computed from, transitively. A build that selects one
+// of them is then refused with the value that depends on it, not only the name
+// written at the use site.
+func (x *extractor) followConsts(idx *declIndex) {
+	work := make([]constKey, 0, len(x.constUses))
+	for c := range x.constUses {
+		work = append(work, c)
+	}
+	for len(work) > 0 {
+		c := work[len(work)-1]
+		work = work[:len(work)-1]
+		what := x.constUses[c]
+		for _, dep := range idx.constDeps(c) {
+			uses := x.constUses[dep]
+			if uses == nil {
+				uses = map[string]bool{}
+				x.constUses[dep] = uses
+			}
+			grew := false
+			for use := range what {
+				if !uses[use] {
+					uses[use] = true
+					grew = true
+				}
+			}
+			if grew {
+				work = append(work, dep)
+			}
+		}
+	}
 }
 
 // upcastCall reports whether e registers an upcaster: a call to a method named

@@ -16,6 +16,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -44,24 +45,40 @@ const Label = "the rule as every other platform states it"
 `,
 	})
 
-	extract := func(goos string) []byte {
+	extract := func(goos string) ([]byte, error) {
 		t.Helper()
 		t.Setenv("GOOS", goos)
 		m, err := Extract(dir, "./...")
 		if err != nil {
-			t.Fatalf("extracting for %s: %v", goos, err)
+			return nil, err
 		}
 		data, err := encode(m)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return data
+		return data, nil
 	}
 
-	linux := extract("linux")
-	darwin := extract("darwin")
-	if bytes.Equal(linux, darwin) {
+	linux, linuxErr := extract("linux")
+	darwin, darwinErr := extract("darwin")
+	if linuxErr != nil || darwinErr != nil {
+		// The declaration is the build's, so the tool refuses the tree rather
+		// than commit one host's statement. Both hosts must say so, naming the
+		// constant's declarations.
+		if linuxErr == nil || darwinErr == nil {
+			t.Fatalf("one host refused the tree and the other wrote a manifest: linux %v, darwin %v", linuxErr, darwinErr)
+		}
+		for _, want := range []string{"label_linux.go", "label_other.go", "Label"} {
+			if !strings.Contains(darwinErr.Error(), want) {
+				t.Errorf("the refusal does not name %q: %v", want, darwinErr)
+			}
+		}
+		if linuxErr.Error() != darwinErr.Error() {
+			t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", linuxErr, darwinErr)
+		}
 		return
 	}
-	t.Fatalf("one source tree produced two manifests, one per host, and both runs exited 0:\n--- linux\n%s\n--- darwin\n%s", linux, darwin)
+	if !bytes.Equal(linux, darwin) {
+		t.Fatalf("one source tree produced two manifests, one per host, and both runs exited 0:\n--- linux\n%s\n--- darwin\n%s", linux, darwin)
+	}
 }
