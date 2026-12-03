@@ -606,6 +606,33 @@ func TestIncompatible(t *testing.T) {
 		{"nested fields reordered in a slice element", one("o: []{a: string, b: int}"), one("o: []{b: int, a: string}"), ""},
 		{"nested fields reordered in a map value", one("o: map[string]{a: string, b: int}"), one("o: map[string]{b: int, a: string}"), ""},
 		{"nested fields reordered inside an anonymous struct", one("o: []{i: {a: string, b: int}, j: int}"), one("o: []{i: {b: int, a: string}, j: int}"), ""},
+		// encoding/json writes an integer map key as its decimal form, so an
+		// old key type's whole domain fitting the new one is not a wire change.
+		{"integer map key widened", one("m: map[int]int"), one("m: map[int64]int"), ""},
+		{"integer map key widened from int32", one("m: map[int32]int"), one("m: map[int64]int"), ""},
+		{"unsigned map key widened", one("m: map[uint]int"), one("m: map[uint64]int"), ""},
+		{"nested integer map key widened", one("o: {m: map[int32]int}"), one("o: {m: map[int64]int}"), ""},
+		// The other direction makes a stored key undecodable, so it stays a
+		// wire change: a narrower integer domain, a signed key read as unsigned,
+		// and a key type that gains or loses its own text encoding.
+		{"integer map key narrowed", one("m: map[int64]int"), one("m: map[int32]int"), "changed shape without a version bump"},
+		{"integer map key narrowed to int", one("m: map[int64]int"), one("m: map[int]int"), "changed shape without a version bump"},
+		{"unsigned map key narrowed", one("m: map[uint64]int"), one("m: map[uint]int"), "changed shape without a version bump"},
+		{"signed map key made unsigned", one("m: map[int]int"), one("m: map[uint]int"), "changed shape without a version bump"},
+		{"unsigned map key made signed", one("m: map[uint64]int"), one("m: map[int64]int"), "changed shape without a version bump"},
+		{"integer map key given a marshaler", one("m: map[int]int"), one("m: map[x.Key]int"), "changed shape without a version bump"},
+		{"map key loses its marshaler", one("m: map[x.Key]int"), one("m: map[int]int"), "changed shape without a version bump"},
+		{"string map key made integer", one("m: map[string]int"), one("m: map[int]int"), "changed shape without a version bump"},
+		{"integer map key made string", one("m: map[int]int"), one("m: map[string]int"), "changed shape without a version bump"},
+		// A JSON name is not a type: a field may legally be called "map[int]",
+		// and renaming it changes the stored object's keys.
+		{"JSON field name that looks like a map key", one("o: {map[int]: int}"), one("o: {map[int64]: int}"), "changed shape without a version bump"},
+		{"JSON field name with a map-key prefix", one("o: {map[int]x: int}"), one("o: {map[int64]x: int}"), "changed shape without a version bump"},
+		// Widening changes an entry's text, so pairing fields by that text could
+		// pair a widened field with a different sibling whose name sorts between
+		// the two spellings. Fields are paired by name instead.
+		{"integer key widened beside a name that sorts between the spellings", one("m: map[int]int", "m: map[int8]: int"), one("m: map[int64]int", "m: map[int8]: int"), ""},
+		{"nested integer key widened beside a name that sorts between the spellings", one("o: {m: map[int]int, m: map[int8]: int}"), one("o: {m: map[int64]int, m: map[int8]: int}"), ""},
 		// The comma in a function signature does not separate fields.
 		{"nested fields reordered beside a function signature", one("o: {f: func(int, string) error, a: string}"), one("o: {a: string, f: func(int, string) error}"), ""},
 
@@ -624,6 +651,10 @@ func TestIncompatible(t *testing.T) {
 		{"nested fields reordered beside a key holding the matching bracket", one("o: {a(: int, b): string}"), one("o: {b): string, a(: int}"), ""},
 		{"nested fields reordered behind a nested inner separator", one("o: {x: y: {a: string, b: int}}"), one("o: {x: y: {b: int, a: string}}"), ""},
 		{"nested fields reordered around a key with both omission options", one("o: {a?empty,zero: string, b: int}"), one("o: {b: int, a?empty,zero: string}"), ""},
+		// An entry the parser cannot split is compared as text, not rejected for
+		// being unparseable: an unchanged type with an unmatched bracket in a
+		// JSON name must still pass the base check.
+		{"unchanged nested unmatched key", one("meta: {a(: int, b: int}"), one("meta: {a(: int, b: int}"), ""},
 
 		// A real change below the top level is still a wire change.
 		{"nested field renamed", one("o: {a: string, b: int}"), one("o: {a: string, c: int}"), "changed shape without a version bump"},

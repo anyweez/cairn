@@ -264,7 +264,7 @@ func Incompatible(old, m *Manifest) []string {
 		case c.Version < was.Version:
 			problems = append(problems, fmt.Sprintf("%s went back from version %d to %d", c.Name, was.Version, c.Version))
 			continue
-		case c.Version == was.Version && !sameFields(c.Fields, was.Fields):
+		case c.Version == was.Version && !compatibleFields(was.Fields, c.Fields):
 			problems = append(problems, fmt.Sprintf("%s changed shape without a version bump (still version %d)", c.Name, c.Version))
 		}
 		// Entries may be stored at any version the base could read, so each
@@ -318,6 +318,214 @@ func sameFields(a, b []string) bool {
 	slices.Sort(a)
 	slices.Sort(b)
 	return slices.Equal(a, b)
+}
+
+// compatibleFields is sameFields for a manifest compared with an earlier one:
+// it also accepts an integer map key widened to a type that can decode every
+// key the old one could write. encoding/json writes an integer key as its
+// decimal form, so map[int]int and map[int64]int store the same object and an
+// entry read through the narrower key decodes unchanged through the wider one.
+// The render keeps the key's Go type, because that type is the domain of keys
+// the field can read; the compatibility is a property of the two domains, not
+// of the text, and it is decided here rather than by making every integer
+// spelling render alike, which would hide a narrowing.
+func compatibleFields(a, b []string) bool {
+	if sameFields(a, b) {
+		return true
+	}
+	return compatibleFieldList(canonicalFields(a), canonicalFields(b))
+}
+
+// compatibleFieldList compares two canonical field lists by name rather than by
+// position. Widening a map key changes an entry's text, which can move it past
+// a sibling whose name sorts between the two spellings, so sorting both lists
+// by text could pair one field with another. A field's name is unique in the
+// object it encodes, so each old entry is matched with the new entry that has
+// the same prefix. An entry the parser cannot split is matched only by its full
+// text.
+func compatibleFieldList(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	used := make([]bool, len(b))
+	for _, ae := range a {
+		aPrefix, aShape, aOK := splitCanonicalField(ae)
+		matched := false
+		for j, be := range b {
+			if used[j] {
+				continue
+			}
+			if !aOK {
+				if ae == be {
+					used[j], matched = true, true
+					break
+				}
+				continue
+			}
+			bPrefix, bShape, bOK := splitCanonicalField(be)
+			if bOK && aPrefix == bPrefix && compatibleShape(aShape, bShape) {
+				used[j], matched = true, true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+// splitCanonicalField splits a canonical "name: shape" entry at the first ": "
+// whose remainder is a whole shape, the same separator canonicalEntry uses. The
+// name is left exactly as rendered because a JSON name may hold the same
+// punctuation as a shape.
+func splitCanonicalField(entry string) (prefix, shape string, ok bool) {
+	for i := 0; i+2 <= len(entry); i++ {
+		if entry[i] != ':' || entry[i+1] != ' ' {
+			continue
+		}
+		if shape, ok := canonicalShapeRange(entry, i+2, len(entry)); ok {
+			return entry[:i+2], shape, true
+		}
+	}
+	return "", "", false
+}
+
+// compatibleShape compares two canonical rendered shapes, allowing an integer
+// map key to widen. It is the comparison counterpart of canonicalShapeRange:
+// both shapes are parsed the same way, so a JSON name is never mistaken for a
+// type, and only the key inside a map[...] may differ and still be compatible.
+func compatibleShape(a, b string) bool {
+	if a == b {
+		return true
+	}
+	switch {
+	case strings.HasPrefix(a, "*") && strings.HasPrefix(b, "*"):
+		return compatibleShape(a[1:], b[1:])
+	case strings.HasPrefix(a, "[]") && strings.HasPrefix(b, "[]"):
+		return compatibleShape(a[2:], b[2:])
+	case strings.HasPrefix(a, "["):
+		aPrefix, aElem, aOK := splitArrayShape(a)
+		bPrefix, bElem, bOK := splitArrayShape(b)
+		return aOK && bOK && aPrefix == bPrefix && compatibleShape(aElem, bElem)
+	case strings.HasPrefix(a, "map["):
+		aKey, aValue, aOK := splitMapShape(a)
+		bKey, bValue, bOK := splitMapShape(b)
+		return aOK && bOK && compatibleMapKey(aKey, bKey) && compatibleShape(aValue, bValue)
+	case strings.HasPrefix(a, "string("):
+		aInner, aOK := unwrapStringShape(a)
+		bInner, bOK := unwrapStringShape(b)
+		return aOK && bOK && compatibleShape(aInner, bInner)
+	case strings.HasPrefix(a, "{") && strings.HasPrefix(b, "{"):
+		if !strings.HasSuffix(a, "}") || !strings.HasSuffix(b, "}") {
+			return false
+		}
+		aMembers, aOK := canonicalMembers(a[1 : len(a)-1])
+		bMembers, bOK := canonicalMembers(b[1 : len(b)-1])
+		if !aOK || !bOK {
+			return false
+		}
+		return compatibleFieldList(aMembers, bMembers)
+	}
+	return false
+}
+
+// splitArrayShape splits a rendered fixed-size array, "[N]ELEM", at its closing
+// bracket. The length is part of the wire shape, so the caller compares the
+// prefixes as text.
+func splitArrayShape(shape string) (prefix, elem string, ok bool) {
+	i := 1
+	for i < len(shape) && shape[i] >= '0' && shape[i] <= '9' {
+		i++
+	}
+	if i == 1 || i >= len(shape) || shape[i] != ']' {
+		return "", "", false
+	}
+	elem, ok = canonicalShapeRange(shape, i+1, len(shape))
+	if !ok {
+		return "", "", false
+	}
+	return shape[:i+1], elem, true
+}
+
+// splitMapShape splits "map[KEY]ELEM" at the bracket that leaves both a whole
+// key and a whole value, so a generic key type's own brackets stay part of the
+// key.
+func splitMapShape(shape string) (key, value string, ok bool) {
+	if !strings.HasPrefix(shape, "map[") {
+		return "", "", false
+	}
+	for i := len("map["); i < len(shape); i++ {
+		if shape[i] != ']' {
+			continue
+		}
+		key, keyOK := canonicalShapeRange(shape, len("map["), i)
+		value, valueOK := canonicalShapeRange(shape, i+1, len(shape))
+		if keyOK && valueOK {
+			return key, value, true
+		}
+	}
+	return "", "", false
+}
+
+// unwrapStringShape returns the shape inside the renderer's "string(...)"
+// wrapper for a type that writes itself as text.
+func unwrapStringShape(shape string) (inner string, ok bool) {
+	if !strings.HasPrefix(shape, "string(") || !strings.HasSuffix(shape, ")") {
+		return "", false
+	}
+	return canonicalShapeRange(shape, len("string("), len(shape)-1)
+}
+
+// compatibleMapKey reports whether a field keyed by the old type can be read
+// through the new one. A string-kind key has already been rendered as "string"
+// whatever its Go type, and a key that marshals itself keeps its type name, so
+// only the plain integer domains are related here. Widening holds when the old
+// domain fits the new one and the signedness is the same: a stored "-1" no
+// longer decodes into an unsigned key, and a stored key beyond int64 no longer
+// decodes into a signed one. int and uint are at least 32 bits and may be 64,
+// so as a source their domain is 64 bits and as a destination they only
+// guarantee 32; that is what makes int -> int64 safe and int64 -> int not.
+func compatibleMapKey(a, b string) bool {
+	if a == b {
+		return true
+	}
+	aDomain, aOK := integerKeyDomain(a)
+	bDomain, bOK := integerKeyDomain(b)
+	return aOK && bOK && aDomain.signed == bDomain.signed && aDomain.max <= bDomain.min
+}
+
+type keyDomain struct {
+	signed   bool
+	min, max int // bits guaranteed when read, and needed when written
+}
+
+func integerKeyDomain(key string) (keyDomain, bool) {
+	signed := func(min, max int) (keyDomain, bool) { return keyDomain{signed: true, min: min, max: max}, true }
+	unsigned := func(min, max int) (keyDomain, bool) { return keyDomain{min: min, max: max}, true }
+	switch key {
+	case "int":
+		return signed(32, 64)
+	case "int8":
+		return signed(8, 8)
+	case "int16":
+		return signed(16, 16)
+	case "int32", "rune":
+		return signed(32, 32)
+	case "int64":
+		return signed(64, 64)
+	case "uint", "uintptr":
+		return unsigned(32, 64)
+	case "uint8", "byte":
+		return unsigned(8, 8)
+	case "uint16":
+		return unsigned(16, 16)
+	case "uint32":
+		return unsigned(32, 32)
+	case "uint64":
+		return unsigned(64, 64)
+	}
+	return keyDomain{}, false
 }
 
 // canonicalFields sorts the members of every struct in each rendered shape, so
