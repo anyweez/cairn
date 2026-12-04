@@ -147,7 +147,9 @@ func (e *NotStorableError) Error() string {
 // seconds in it to the minute without reporting anything, storing an instant
 // that was never sent. A time used as a map key is checked through its
 // MarshalText round trip instead, because that is how json writes and reads an
-// object key.
+// object key. Two distinct keys that write the same object name are refused:
+// json.Unmarshal and jsonb both keep one member where the map had two, so the
+// entry would hold a map with an entry missing.
 //
 // It walks the same values json.Marshal does. A type with its own MarshalText
 // is checked through the text it returns, because json writes it through its
@@ -312,11 +314,25 @@ func checkStorable(v reflect.Value, path string, seen map[visit]bool) error {
 			return nil
 		}
 		defer delete(seen, k)
+		// Only a key json renders through MarshalText can write two distinct
+		// Go keys as one object name: a string-kind key is its own text and an
+		// integer key its decimal form, so distinct keys never collide.
+		var names map[string]struct{}
+		if keyType := v.Type().Key(); keyType.Kind() != reflect.String && keyType.Implements(textMarshalerType) {
+			names = make(map[string]struct{}, v.Len())
+		}
 		iter := v.MapRange()
 		for iter.Next() {
 			key, err := checkMapKey(iter.Key(), path+" key")
 			if err != nil {
 				return err
+			}
+			if names != nil {
+				if _, dup := names[key]; dup {
+					return &NotStorableError{Path: path, Why: fmt.Sprintf(
+						"it has two map keys that both write the JSON name %q, so one entry would be lost", key)}
+				}
+				names[key] = struct{}{}
 			}
 			if err := checkStorable(iter.Value(), path+"["+key+"]", seen); err != nil {
 				return err
@@ -587,7 +603,10 @@ func checkMapKey(k reflect.Value, path string) (string, error) {
 	return k.String(), nil
 }
 
-var timeType = reflect.TypeFor[time.Time]()
+var (
+	timeType          = reflect.TypeFor[time.Time]()
+	textMarshalerType = reflect.TypeFor[encoding.TextMarshaler]()
+)
 
 // offsetSecondsLayout is RFC 3339 with the zone offset in seconds. time's own
 // layouts carry an offset only to the minute, which would print the instant
@@ -761,7 +780,9 @@ func renderStorableTimeText(v reflect.Value, t time.Time, path string) (string, 
 // the type's to decide, but what jsonb can keep is not.
 //
 // A number in those bytes is checked too: jsonb parses it into numeric, whose
-// range is narrower than JSON's.
+// range is narrower than JSON's, and a member name that appears twice in one
+// object is refused, because json.Unmarshal and jsonb both keep one member
+// where the bytes held two values.
 //
 // The replacement-character escape is refused for a different reason, and it
 // is the one refusal here that can be a false positive. A marshaler built on
@@ -818,7 +839,76 @@ func checkMarshalledJSON(data []byte, path string) error {
 		}
 		i += 6
 	}
+	if err := checkMarshalledNames(data, path); err != nil {
+		return err
+	}
 	return checkMarshalledNumbers(data, path)
+}
+
+// checkMarshalledNames refuses bytes in which one JSON object names a member
+// twice. json.Unmarshal and Postgres jsonb both keep one member where the
+// bytes held two, so a repeated name silently drops a value the marshaler
+// wrote. Reading the bytes as tokens finds a repeated name at any depth,
+// including one written with an escape, because a token carries the string it
+// names rather than the bytes that spell it. Bytes that are not JSON are left
+// to json.Marshal, which refuses them, so there is no entry to keep.
+func checkMarshalledNames(data []byte, path string) error {
+	if bytes.IndexByte(data, '{') < 0 {
+		// No object, so no member name to repeat. A time is written as a
+		// string, and decoding every one of them to learn that is waste.
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	// A number outside float64's range is still a number jsonb can keep, and
+	// the decoder would abandon the scan at it and never reach a repeated name
+	// after it.
+	dec.UseNumber()
+	return checkJSONNames(dec, path)
+}
+
+// checkJSONNames reads one JSON value from dec, refusing an object in it that
+// names a member twice. Bytes the decoder cannot read are left to json.Marshal,
+// which refuses them, so a read error ends the check rather than the entry.
+func checkJSONNames(dec *json.Decoder, path string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil // a scalar value or member name
+	}
+	switch delim {
+	case '{':
+		names := map[string]struct{}{}
+		for dec.More() {
+			tok, err := dec.Token()
+			if err != nil {
+				return nil
+			}
+			name, ok := tok.(string)
+			if !ok {
+				return nil
+			}
+			if _, dup := names[name]; dup {
+				return &NotStorableError{Path: path, Why: fmt.Sprintf(
+					"its JSON names the member %q twice, so one of the two values would be lost", name)}
+			}
+			names[name] = struct{}{}
+			if err := checkJSONNames(dec, path); err != nil {
+				return err
+			}
+		}
+		_, _ = dec.Token() // '}'
+	case '[':
+		for dec.More() {
+			if err := checkJSONNames(dec, path); err != nil {
+				return err
+			}
+		}
+		_, _ = dec.Token() // ']'
+	}
+	return nil
 }
 
 // jsonNumberType is encoding/json's number literal passthrough. Its Go kind is
