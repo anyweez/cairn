@@ -22,7 +22,10 @@
 # reads whose it is, and a caller that finds the name free takes it. A caller
 # killed while holding the lock does not wedge the fixture: a lock whose PID is
 # gone is taken over, and so is one whose PID a later process was given, which
-# `kill -0` alone would keep alive forever (see _lock_pid_reused). A recorded
+# `kill -0` alone would keep alive forever (see _lock_pid_reused). An exited
+# holder its parent has not reaped is taken over too: a zombie answers both
+# `kill -0` and `ps`, so _lock_process_alive reads its state rather than its
+# existence. A recorded
 # PID that is still alive keeps the lock however long it takes -- a first-time
 # `docker pull` inside `docker run` can exceed a minute.
 # A caller whose read straddles a release sees no link: it retries and acquires,
@@ -41,11 +44,22 @@
 _lock_dir=
 _lock_held=
 
-# Whether PID names a process at all. `kill -0` fails for a process that
-# exists but belongs to another user, so a live holder in a shared TMPDIR would
-# read as gone; ps answers for a process this user may not signal.
+# Whether PID names a process that can still release the lock. `kill -0` fails
+# for a process that exists but belongs to another user, so a live holder in a
+# shared TMPDIR would read as gone; ps answers for a process this user may not
+# signal. A process that has exited but was not reaped by its parent -- a
+# zombie -- answers both, yet it will never run again and can never release the
+# lock, so ps is asked for its state too and Z is not a live holder. A state
+# that cannot be read is left as alive: taking a live holder's lock is the
+# failure this lock exists to prevent.
 _lock_process_alive() {
-  kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1
+  local state
+  kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1 || return 1
+  state=$(ps -p "$1" -o stat= 2>/dev/null) || return 0
+  case $state in
+    *Z*) return 1 ;;
+  esac
+  return 0
 }
 
 # The seconds a process has been running, from ps's POSIX etime field
