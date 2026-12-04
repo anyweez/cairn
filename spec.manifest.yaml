@@ -76,11 +76,6 @@ rules:
     status: proposed
     statement: A member whose position endorsed the chosen option records a disagree-and-commit answer.
     package: github.com/anyweez/cairn/examples/decisions
-  - id: ZZ1
-    kind: never
-    status: established
-    statement: A result records a time zone other than the one it returns with.
-    package: github.com/anyweez/cairn/spectest_test
 codecs:
   - sum: github.com/anyweez/cairn/examples/decisions.Effect
     name: decision.index_references
