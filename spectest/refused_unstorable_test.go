@@ -1,6 +1,7 @@
 package spectest_test
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -8,6 +9,7 @@ import (
 
 	"github.com/anyweez/cairn"
 	"github.com/anyweez/cairn/codec"
+	"github.com/anyweez/cairn/spec"
 	"github.com/anyweez/cairn/spectest"
 )
 
@@ -59,6 +61,56 @@ func TestRefusedUnstorableMessagePassesD6(t *testing.T) {
 				spectest.Encodable.ID, msg)
 		}
 		t.Fatalf("the machine failed for some other reason:\n%s", msg)
+	}
+}
+
+// The ledger answers a refusal of a message it cannot store without recording
+// anything, so it returns the decider's refusal as it was made: the text is
+// never rewritten, because there is no entry to read it back from. A law about
+// a refusal's text must be judged on that text, not on the rewrite a recorded
+// refusal gets.
+func TestRefusedUnstorableMessageKeepsTheDecidersRefusalText(t *testing.T) {
+	const decided = "bad \xff text"
+	m := noteMachine()
+	m.Decider.Decide = func(_ int, msg noteMsg) cairn.Decision[int, int, struct{}] {
+		if !cairn.StorableText(msg.(note).Text) {
+			return cairn.Refuse[int, int, struct{}]("invalid", "%s", decided)
+		}
+		return cairn.Accept[int, int, struct{}](1, []int{1})
+	}
+	rule := spec.Rule{ID: "ZZR6", Kind: spec.Never, Status: spec.Established,
+		Statement: "A refusal of a message no entry records carries text the caller does not receive."}
+	m.Laws = []spec.Law[int, noteMsg, int, int, struct{}]{{Rule: rule,
+		Check: func(tr spec.Transition[int, noteMsg, int, int, struct{}]) spec.Verdict {
+			if tr.Decision.Refusal == nil {
+				return spec.Pass
+			}
+			return spec.Check(tr.Decision.Refusal.Message == decided,
+				"the refusal message is %q, the decider's is %q", tr.Decision.Refusal.Message, decided)
+		}}}
+
+	// Premise: the message codec rejects the message, and the refusal text is
+	// one json.Marshal would rewrite, so the two paths differ here.
+	if env, err := m.Codecs.Messages.Encode(note{Text: "bad\xff"}); err == nil {
+		t.Fatalf("the codec stored the message as %v; this is not the case under test", env)
+	}
+	data, err := json.Marshal(&cairn.Refusal{Code: "invalid", Message: decided})
+	if err != nil {
+		t.Fatalf("marshalling the refusal: %v", err)
+	}
+	var stored cairn.Refusal
+	if err := json.Unmarshal(data, &stored); err != nil {
+		t.Fatalf("unmarshalling the refusal: %v", err)
+	}
+	if stored.Message == decided || !strings.ContainsRune(stored.Message, '\uFFFD') {
+		t.Fatalf("the refusal round trip kept %q, so this is not the case under test", stored.Message)
+	}
+
+	if msg, failed, err := spectest.Fails(t, m.Check); err != nil {
+		t.Fatalf("the check did not finish cleanly: %v", err)
+	} else if failed {
+		t.Fatalf("the check judged a law on the rewritten refusal text, but the ledger returns the decider's %q: %s",
+			decided, msg)
 	}
 }
 

@@ -251,7 +251,7 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 		// for D6, which judges the message the caller sent and the entry holds;
 		// the laws, changes and models get the same value Decide did, so a
 		// transition is one the ledger can produce.
-		on := m.storedMessage(msg)
+		on, recorded := m.storedMessage(msg)
 		// Each call gets its own copy of that value: one live value shared by
 		// both calls would answer "did the first call change its input?" under
 		// D1's name.
@@ -312,7 +312,7 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 		// receives, the events the stream stores and reloads, and the effects the
 		// outbox delivers. The events are decoded afresh here, not shared with
 		// the fold above, so a fold's write cannot reach a law or the replay.
-		stored := m.storedDecision(decision)
+		stored := m.storedDecision(decision, recorded)
 		tr := spec.Transition[S, M, R, Ev, Ef]{Before: state, Msg: on, Decision: stored, After: after}
 		for _, l := range m.Laws {
 			j(l.Rule, checked(func() spec.Verdict { return l.Check(clone(tr)) }))
@@ -400,30 +400,42 @@ func (m Machine[S, M, R, Ev, Ef]) checkSnapshot(j func(spec.Rule, spec.Verdict),
 // exactly as the ledger decides a message it cannot encode, and D6 reports it.
 // A codec that panics is reported by D6 when checkCodecs runs the same round
 // trip, so the run goes on with the message as sent.
-func (m Machine[S, M, R, Ev, Ef]) storedMessage(msg M) M {
+//
+// The second result says whether the ledger records an entry for the message,
+// which decides what the refusal of it carries: a message the codec cannot
+// store and read back is answered without an entry, so its refusal is returned
+// as the decider made it. A machine with no message codec cannot tell, and the
+// refusal's own text is all that is left to go on.
+func (m Machine[S, M, R, Ev, Ef]) storedMessage(msg M) (M, bool) {
 	if m.Codecs == nil {
-		return msg
+		return msg, true
 	}
-	stored, ok := guard(func() M { v, _ := storedAs(m.Codecs.Messages, msg); return v })
-	if !ok {
-		return msg
+	var storable bool
+	stored, ok := guard(func() M {
+		v, s := storedAs(m.Codecs.Messages, msg)
+		storable = s
+		return v
+	})
+	if !ok || !storable {
+		return msg, false
 	}
-	return stored.value
+	return stored.value, true
 }
 
 // storedDecision is the decision as the ledger records and returns it: an
 // accepted result decoded back from the envelope the entry stores, each event
 // decoded back from its own envelope, and each effect as the outbox stores and
 // delivers it. A refusal stores no result, so the zero R is what a caller
-// receives for it, and its text is the text the ledger rewrites and returns. A
-// value the codec cannot store is copied as Decide produced it, so the run goes
-// on and D6 reports the one that cannot be stored.
-func (m Machine[S, M, R, Ev, Ef]) storedDecision(d cairn.Decision[R, Ev, Ef]) cairn.Decision[R, Ev, Ef] {
+// receives for it, and its text is the text the ledger rewrites and returns,
+// unless the message itself was never recorded. A value the codec cannot store
+// is copied as Decide produced it, so the run goes on and D6 reports the one
+// that cannot be stored.
+func (m Machine[S, M, R, Ev, Ef]) storedDecision(d cairn.Decision[R, Ev, Ef], recorded bool) cairn.Decision[R, Ev, Ef] {
 	stored := d
 	if d.Refused() {
 		var zero R
 		stored.Result = zero
-		stored.Refusal = storedRefusal(d.Refusal)
+		stored.Refusal = storedRefusal(d.Refusal, recorded)
 		return stored
 	}
 	stored.Result = m.storedResult(d.Result)
@@ -435,10 +447,11 @@ func (m Machine[S, M, R, Ev, Ef]) storedDecision(d cairn.Decision[R, Ev, Ef]) ca
 // storedRefusal is the refusal a caller receives for an entry the ledger
 // records: json.Marshal rewrites text that is not valid UTF-8 to U+FFFD, and
 // the ledger stores and returns that rewritten text. A refusal the ledger
-// answers without recording — an unstorable code, or a NUL in its message — is
-// returned as the decider made it, so it is left alone.
-func storedRefusal(r *cairn.Refusal) *cairn.Refusal {
-	if r == nil || !cairn.StorableText(r.Code) || strings.ContainsRune(r.Message, 0) {
+// answers without recording — a message it could not store, an unstorable code,
+// or a NUL in its message — is returned as the decider made it, so it is left
+// alone.
+func storedRefusal(r *cairn.Refusal, recorded bool) *cairn.Refusal {
+	if !recorded || r == nil || !cairn.StorableText(r.Code) || strings.ContainsRune(r.Message, 0) {
 		return r
 	}
 	data, err := json.Marshal(r)
