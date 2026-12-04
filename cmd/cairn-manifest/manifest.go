@@ -482,7 +482,14 @@ func (x *extractor) shapeConsts() {
 }
 
 func (x *extractor) file(p *packages.Package, f *ast.File, name string) {
-	build := fileBuild(name)
+	if fileBuild(name) != "" {
+		// A file a build constraint selects is never the module's spec, so
+		// refuseConstrainedSpec refuses it by name with its constraint. Reading
+		// its values here would record one build's answer and report a helper
+		// it builds as an extraction error on the host that includes it, which
+		// is a different answer from the host that does not.
+		return
+	}
 	for _, decl := range f.Decls {
 		gen, ok := decl.(*ast.GenDecl)
 		if !ok || gen.Tok != token.VAR {
@@ -501,9 +508,9 @@ func (x *extractor) file(p *packages.Package, f *ast.File, name string) {
 				}
 				switch {
 				case isNamed(obj.Type(), specPath, "Rule"):
-					x.rule(p, ident, value, build)
+					x.rule(p, ident, value)
 				case isNamed(obj.Type(), fsmPath, "Table"):
-					x.table(p, ident, value, build)
+					x.table(p, ident, value)
 				}
 			}
 		}
@@ -519,13 +526,13 @@ func (x *extractor) file(p *packages.Package, f *ast.File, name string) {
 	}
 	ast.Inspect(f, func(n ast.Node) bool {
 		if call, ok := n.(*ast.CallExpr); ok {
-			x.codecCall(p, call, build)
+			x.codecCall(p, call)
 		}
 		return true
 	})
 }
 
-func (x *extractor) rule(p *packages.Package, ident *ast.Ident, value ast.Expr, build string) {
+func (x *extractor) rule(p *packages.Package, ident *ast.Ident, value ast.Expr) {
 	r, err := x.ruleValue(p, ident, value)
 	if err != nil {
 		x.errs = append(x.errs, err.Error())
@@ -538,11 +545,7 @@ func (x *extractor) rule(p *packages.Package, ident *ast.Ident, value ast.Expr, 
 	}
 	x.ruleAt[r.ID] = at
 	x.rules = append(x.rules, r)
-	// A rule declared behind a constraint is refused by the file it is in, and
-	// what it reads is that build's, so it does not name the module's constants.
-	if build == "" {
-		x.noteConsts(p, value, "the fields of rule "+r.ID)
-	}
+	x.noteConsts(p, value, "the fields of rule "+r.ID)
 }
 
 // ruleValue reads a rule literal, or reports what it cannot state exactly. It
@@ -612,7 +615,7 @@ func (x *extractor) enum(p *packages.Package, lit *ast.CompositeLit, typeName st
 	return fmt.Sprintf("%s(%d)", typeName, n)
 }
 
-func (x *extractor) table(p *packages.Package, ident *ast.Ident, value ast.Expr, build string) {
+func (x *extractor) table(p *packages.Package, ident *ast.Ident, value ast.Expr) {
 	name := p.PkgPath + "." + ident.Name
 	call, ok := value.(*ast.CallExpr)
 	if !ok || !isFunc(p.TypesInfo, call, fsmPath, "New") {
@@ -636,11 +639,7 @@ func (x *extractor) table(p *packages.Package, ident *ast.Ident, value ast.Expr,
 		return
 	}
 	x.tables = append(x.tables, t)
-	// As with a rule, a table declared behind a constraint is refused by its
-	// own file and does not name the module's constants.
-	if build == "" {
-		x.noteConsts(p, call, "the edges of table "+t.Name)
-	}
+	x.noteConsts(p, call, "the edges of table "+t.Name)
 }
 
 // tableValue renders the edges an fsm.New call lists, or reports what it cannot
@@ -694,7 +693,7 @@ func (x *extractor) tableValue(p *packages.Package, ident *ast.Ident, call *ast.
 	return t, nil
 }
 
-func (x *extractor) codecCall(p *packages.Package, call *ast.CallExpr, build string) {
+func (x *extractor) codecCall(p *packages.Package, call *ast.CallExpr) {
 	info := p.TypesInfo
 	switch {
 	case isFunc(info, call, codecPath, "Register"):
@@ -723,11 +722,12 @@ func (x *extractor) codecCall(p *packages.Package, call *ast.CallExpr, build str
 		}
 		n, _ := constant.Int64Val(version)
 		shape, refs := shapeFields(v)
-		// A registration behind a constraint is refused by the file it is in,
-		// and its shape is that build's, so it does not name the module's shape.
-		if build == "" {
-			x.noteShapeRefs(refs, constant.StringVal(name))
-		}
+		x.noteShapeRefs(refs, constant.StringVal(name))
+		// The name keys every entry already in the ledger and the version
+		// decides how it is decoded, so both are part of the recorded spec and
+		// the constants behind them are followed like a rule's fields.
+		x.noteConsts(p, call.Args[1], "the name of the codec registered for "+typeString(sum))
+		x.noteConsts(p, call.Args[2], "the version of the codec registered for "+typeString(sum))
 		c := &Codec{
 			// reflect resolves an alias, so the runtime names the aliased type;
 			// resolve both here or a registration through an alias is recorded
@@ -775,6 +775,8 @@ func (x *extractor) codecCall(p *packages.Package, call *ast.CallExpr, build str
 			return
 		}
 		n, _ := constant.Int64Val(from)
+		x.noteConsts(p, call.Args[first], "the name of the upcaster for "+typeString(sum))
+		x.noteConsts(p, call.Args[first+1], "the from version of the upcaster for "+typeString(sum))
 		x.upcasts = append(x.upcasts, upcast{
 			sum:  typeString(sum),
 			name: constant.StringVal(name),

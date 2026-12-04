@@ -9,6 +9,9 @@ package main
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
@@ -790,6 +793,309 @@ const start = "opening elsewhere"
 		for _, want := range []string{"R1", "start_linux.go", "start_other.go"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("refusing on %s does not name %s: %v", goos, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+}
+
+// The declaration index is what lets the constrained scan name a declaration
+// reached through another: a constant through a file or package that computes
+// it, a helper through the result type it returns. The files are parsed the way
+// refuseConstrainedSpec parses them, so this is the index a refusal reads.
+func TestDeclIndexFollowsNamesAcrossFilesAndPackages(t *testing.T) {
+	dir := writeModule(t, `module example.com/cross
+
+go 1.26.0
+`, map[string]string{
+		"base/one.go": `package base
+
+import "github.com/anyweez/cairn/spec"
+
+type RuleAlias = spec.Rule
+
+const Base = 2
+`,
+		"base/two.go": `package base
+
+const Doubled = Base * 2
+
+func MakeRule() RuleAlias { return RuleAlias{} }
+`,
+		"app/events.go": `package app
+
+import (
+	"github.com/anyweez/cairn/spec"
+
+	"example.com/cross/base"
+)
+
+const Size = base.Doubled + 1
+
+type LocalRule = base.RuleAlias
+
+var CommonRule = spec.Rule{ID: "C1", Kind: spec.Can, Status: spec.Proposed, Statement: "Every build has this one."}
+`,
+		"app/rule_other.go": `//go:build !linux
+
+package app
+
+import "example.com/cross/base"
+
+var OtherRule = base.MakeRule()
+`,
+	})
+
+	x := &extractor{dir: dir, seen: map[string]bool{}, dirPkg: map[string]string{}}
+	files := []string{
+		filepath.Join(dir, "app", "events.go"),
+		filepath.Join(dir, "app", "rule_other.go"),
+		filepath.Join(dir, "base", "one.go"),
+		filepath.Join(dir, "base", "two.go"),
+	}
+	trees := map[string]*ast.File{}
+	for _, path := range files {
+		f, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trees[path] = f
+	}
+	idx := x.declIndex(files, trees)
+
+	if got, want := idx.constDeps(constKey{pkg: "example.com/cross/app", name: "Size"}), []constKey{{pkg: "example.com/cross/base", name: "Doubled"}}; !slices.Equal(got, want) {
+		t.Errorf("a constant read through another package: got %v, want %v", got, want)
+	}
+	if got, want := idx.constDeps(constKey{pkg: "example.com/cross/base", name: "Doubled"}), []constKey{{pkg: "example.com/cross/base", name: "Base"}}; !slices.Equal(got, want) {
+		t.Errorf("a constant computed in a sibling file: got %v, want %v", got, want)
+	}
+
+	appKey := packageKey(files[0], trees[files[0]])
+	local := localImports(trees[files[0]])
+	if got := idx.specKind(appKey, local, &ast.Ident{Name: "LocalRule"}); got != "rule" {
+		t.Errorf("an alias of another package's alias: got %q, want rule", got)
+	}
+
+	var call *ast.CallExpr
+	ast.Inspect(trees[files[1]], func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok {
+			call = c
+		}
+		return true
+	})
+	if call == nil {
+		t.Fatal("the module has no helper call to read")
+	}
+	otherKey := packageKey(files[1], trees[files[1]])
+	d, ok := idx.funcResult(otherKey, localImports(trees[files[1]]), call.Fun)
+	if !ok {
+		t.Fatal("the helper call did not resolve to its declaration")
+	}
+	if got := idx.specKind(d.pkg, d.local, d.typ); got != "rule" {
+		t.Errorf("a helper returning another package's alias: got %q, want rule", got)
+	}
+}
+
+// An upcaster's name and version decide how an entry already in the ledger is
+// read, so the constants behind them are part of the recorded spec too. A pair
+// declared once per platform is two different histories, and the tool refuses
+// the declarations rather than write one host's answer.
+func TestAUpcastWhoseVersionsComeFromPlatformConstantsIsRefusedOnEveryHost(t *testing.T) {
+	dir := writeModule(t, `module example.com/upcastconst
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"events.go": `package upcastconst
+
+import "github.com/anyweez/cairn/codec"
+
+type Event interface{ isEvent() }
+
+type Payload struct {
+	ID string ` + "`json:\"id\"`" + `
+}
+
+func (Payload) isEvent() {}
+
+var Codecs = codec.New[Event]()
+
+func init() {
+	codec.Register[Payload](Codecs, "upcastconst.payload", 2)
+	Codecs.Upcast(UpcastName, UpcastFrom, nil)
+}
+`,
+		"name_linux.go": `//go:build linux
+
+package upcastconst
+
+const (
+	UpcastName = "upcastconst.payload"
+	UpcastFrom = 1
+)
+`,
+		"name_other.go": `//go:build !linux
+
+package upcastconst
+
+const (
+	UpcastName = "upcastconst.payload"
+	UpcastFrom = 2
+)
+`,
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: one build's upcast version was recorded as the module's", goos)
+		}
+		for _, want := range []string{"name_linux.go", "name_other.go", "UpcastName", "UpcastFrom"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+}
+
+// A helper can be a method or a dot-imported function as easily as a
+// package-qualified one, and a rule it builds in a constrained file is still
+// that build's rule. The scan follows the receiver's type and the dot-imported
+// package, so neither form is silently accepted.
+func TestAHelperMethodOrDotImportedRuleInAConstrainedFileIsRefused(t *testing.T) {
+	dir := writeModule(t, `module example.com/methodhelper
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"base/base.go": `package base
+
+import "github.com/anyweez/cairn/spec"
+
+type RuleAlias = spec.Rule
+
+type Builder struct{}
+
+func (Builder) MakeRule() RuleAlias { return RuleAlias{} }
+
+func MakeRule() RuleAlias { return RuleAlias{} }
+`,
+		"app/events.go": `package app
+
+import (
+	"github.com/anyweez/cairn/spec"
+
+	"example.com/methodhelper/base"
+)
+
+var CommonRule = spec.Rule{ID: "C1", Kind: spec.Can, Status: spec.Proposed, Statement: "Every build has this one."}
+
+var B = base.Builder{}
+`,
+		"app/rule_other.go": `//go:build !linux
+
+package app
+
+import . "example.com/methodhelper/base"
+
+var MethodRule = B.MakeRule()
+
+var DotRule = MakeRule()
+`,
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: a rule built by a method or a dot-imported helper was omitted from the manifest", goos)
+		}
+		for _, want := range []string{"rule_other.go", "//go:build !linux", "MethodRule", "DotRule"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
+			}
+		}
+		msgs = append(msgs, err.Error())
+	}
+	if msgs[0] != msgs[1] {
+		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+}
+
+// A constant declared once per build has one value expression per build, and
+// the recorded value depends on every one of them. Following only the last
+// file read would leave the other build's deeper dependency unrefused.
+func TestAConstantVariantIsFollowedThroughEveryBuild(t *testing.T) {
+	dir := writeModule(t, `module example.com/variantconst
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"rule.go": `package variantconst
+
+import "github.com/anyweez/cairn/spec"
+
+var Open = spec.Rule{ID: "R1", Kind: spec.Can, Status: spec.Proposed, Statement: sentence}
+`,
+		"size.go": `package variantconst
+
+const sentence = derived
+`,
+		"size_linux.go": `//go:build linux
+
+package variantconst
+
+const derived = linuxText
+`,
+		"size_other.go": `//go:build !linux
+
+package variantconst
+
+const derived = otherText
+`,
+		"text_linux.go": `//go:build linux
+
+package variantconst
+
+const linuxText = "opening on linux"
+`,
+		"text_other.go": `//go:build !linux
+
+package variantconst
+
+const otherText = "opening elsewhere"
+`,
+	})
+
+	var msgs []string
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: one build's statement was recorded as the module's rule", goos)
+		}
+		for _, want := range []string{"size_linux.go", "size_other.go", "text_linux.go", "text_other.go"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
 			}
 		}
 		msgs = append(msgs, err.Error())
