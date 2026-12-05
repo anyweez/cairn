@@ -215,3 +215,64 @@ func TestAModelSeesTheResultTheCodecStores(t *testing.T) {
 			at.Format("MST"), stored.Format("MST"), msg)
 	}
 }
+
+// TestALawSeesTheEffectTheCodecStores is the effect-side case. The ledger
+// stores an accepted decision's effects in the outbox and hands each dispatch
+// the value decoded from the envelope, so a law about an effect is judged
+// against that value too.
+func TestALawSeesTheEffectTheCodecStores(t *testing.T) {
+	at := zzqaStoredZone()
+	msgs := codec.New[int]()
+	codec.Register[int](msgs, "zzqa.effect_msg", 1)
+	results := codec.New[int]()
+	codec.Register[int](results, "zzqa.effect_result", 1)
+	events := codec.New[int]()
+	codec.Register[int](events, "zzqa.effect_event", 1)
+	effects := codec.New[time.Time]()
+	codec.Register[time.Time](effects, "zzqa.effect", 1)
+	ruleset := &codec.Set[int, int, int, time.Time]{Messages: msgs, Results: results, Events: events, Effects: effects}
+
+	rule := spec.Rule{ID: "ZZR4", Kind: spec.Never, Status: spec.Established,
+		Statement: "An effect carries a numeric offset instead of the zone it was decided with."}
+
+	m := spectest.Machine[int, int, int, int, time.Time]{
+		Decider: cairn.Decider[int, int, int, int, time.Time]{
+			Initial: func() int { return 0 },
+			Decide: func(int, int) cairn.Decision[int, int, time.Time] {
+				return cairn.Accept[int, int, time.Time](0, nil, at)
+			},
+			Evolve: func(s int, _ int) int { return s },
+		},
+		Messages: func(t *rapid.T, _ int) int { return rapid.IntRange(1, 1).Draw(t, "msg") },
+		Codecs:   ruleset,
+		Laws: []spec.Law[int, int, int, int, time.Time]{{Rule: rule,
+			Check: func(tr spec.Transition[int, int, int, int, time.Time]) spec.Verdict {
+				if len(tr.Decision.Effects) != 1 {
+					return spec.Fail("the decision carries %d effects, want 1", len(tr.Decision.Effects))
+				}
+				zone := tr.Decision.Effects[0].Format("MST")
+				return spec.Check(!zzqaNumericOffset(zone), "the effect carries the offset %q", zone)
+			}}},
+	}
+
+	env, err := ruleset.Effects.Encode(at)
+	if err != nil {
+		t.Fatalf("encoding the effect: %v", err)
+	}
+	stored, err := ruleset.Effects.Decode(env)
+	if err != nil {
+		t.Fatalf("decoding the effect: %v", err)
+	}
+	if got := stored.Format("MST"); got != "+0100" {
+		t.Fatalf("the stored effect carries the zone %q, so the codec does not drop the name", got)
+	}
+
+	msg, failed, err := spectest.Fails(t, m.Check)
+	if err != nil {
+		t.Fatalf("the check did not finish cleanly: %v", err)
+	}
+	if !failed {
+		t.Fatalf("the check passed a law about an effect no handler receives: the law sees %q, every dispatch receives %q: %s",
+			at.Format("MST"), stored.Format("MST"), msg)
+	}
+}
