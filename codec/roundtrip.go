@@ -1,6 +1,7 @@
 package codec
 
 import (
+	"fmt"
 	"math"
 	"reflect"
 	"time"
@@ -35,6 +36,77 @@ func EqualRoundTripped(a, b any) bool {
 		return true
 	}
 	return equalRoundTripValue(reflect.ValueOf(a), reflect.ValueOf(b), map[visit]bool{})
+}
+
+// DifferencePath reports where a and b differ by EqualRoundTripped's notion,
+// as a path in the same form CheckStorable uses for a value it cannot keep,
+// such as "value.Note". It returns the empty string when the two are equal, so
+// a caller that has to name the field a round trip changed can use it instead
+// of only saying that something changed.
+func DifferencePath(a, b any) string {
+	if reflect.DeepEqual(a, b) {
+		return ""
+	}
+	return differencePath(reflect.ValueOf(a), reflect.ValueOf(b), "value", map[visit]bool{})
+}
+
+// differencePath narrows a pair EqualRoundTripped tells apart to the first
+// field, element or key that differs. It only descends where the value has a
+// narrower name to offer; a map's key comparison has no stable name, so a map
+// reports the map itself.
+func differencePath(a, b reflect.Value, path string, seen map[visit]bool) string {
+	if equalRoundTripValue(a, b, seen) {
+		return ""
+	}
+	if !a.IsValid() || !b.IsValid() {
+		return path
+	}
+	a, b = readable(a), readable(b)
+	if a.Type() != b.Type() {
+		return path
+	}
+	if _, ok := timeValue(a); ok {
+		return path
+	}
+	switch a.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if a.IsNil() || b.IsNil() {
+			return path
+		}
+		if a.Kind() == reflect.Pointer {
+			k, ok := enter(seen, a)
+			if !ok {
+				return path
+			}
+			defer delete(seen, k)
+		}
+		return differencePath(a.Elem(), b.Elem(), path, seen)
+	case reflect.Struct:
+		a, b = addressable(a), addressable(b)
+		for i := 0; i < a.NumField(); i++ {
+			if p := differencePath(a.Field(i), b.Field(i), path+"."+a.Type().Field(i).Name, seen); p != "" {
+				return p
+			}
+		}
+	case reflect.Array, reflect.Slice:
+		if a.Len() != b.Len() {
+			return path
+		}
+		if a.Kind() == reflect.Slice {
+			k, ok := enter(seen, a)
+			if !ok {
+				return path
+			}
+			defer delete(seen, k)
+		}
+		a, b = addressable(a), addressable(b)
+		for i := 0; i < a.Len(); i++ {
+			if p := differencePath(a.Index(i), b.Index(i), fmt.Sprintf("%s[%d]", path, i), seen); p != "" {
+				return p
+			}
+		}
+	}
+	return path
 }
 
 // equalRoundTripValue walks a pair of the same type, handing each kind to its
