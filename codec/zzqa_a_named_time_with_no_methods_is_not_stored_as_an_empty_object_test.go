@@ -76,3 +76,37 @@ func TestANamedTimeWithNoMethodsIsNotStoredAsAnEmptyObject(t *testing.T) {
 			zzqaMethodlessTimeHolder{At: at}, back)
 	}
 }
+
+// The walk reaches a methodless time through a slice element, a map value and a
+// pointer as well as a struct field, and encoding/json drops the instant in
+// each. Every shape is refused, and the refusal names where the value is.
+func TestANamedTimeWithNoMethodsIsRefusedWhereverTheWalkReachesIt(t *testing.T) {
+	at := zzqaMethodlessTime(time.Date(2026, time.March, 4, 5, 6, 7, 0, time.UTC))
+
+	shapes := []struct {
+		name  string
+		path  string
+		value any
+	}{
+		{"struct field", "value.At", zzqaMethodlessTimeHolder{At: at}},
+		{"slice of holders", "value[0].At", []zzqaMethodlessTimeHolder{{At: at}}},
+		{"map of holders", "value[at].At", map[string]zzqaMethodlessTimeHolder{"at": {At: at}}},
+		{"slice element", "value[0]", []zzqaMethodlessTime{at}},
+		{"map value", "value[at]", map[string]zzqaMethodlessTime{"at": at}},
+		{"interface value", "value[at]", map[string]any{"at": at}},
+		{"pointer", "value", &at},
+		{"pointer field", "value.At", &zzqaMethodlessTimeHolder{At: at}},
+	}
+	for _, s := range shapes {
+		t.Run(s.name, func(t *testing.T) {
+			err := codec.CheckStorable(s.value)
+			var notStorable *codec.NotStorableError
+			if !errors.As(err, &notStorable) {
+				t.Fatalf("CheckStorable(%T) = %v, want a NotStorableError", s.value, err)
+			}
+			if notStorable.Path != s.path {
+				t.Fatalf("path %q, want %q", notStorable.Path, s.path)
+			}
+		})
+	}
+}
