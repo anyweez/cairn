@@ -221,3 +221,29 @@ func TestDeletingAnUnstampedCurrentRowReleasesTheSlot(t *testing.T) {
 		t.Fatalf("deleting a replaced row removed the later unstamped row another member stored: %q", got)
 	}
 }
+
+// A slot can hold a third row that carries no entry either: a request stored
+// after the one whose row the state names, still waiting to be recorded. That
+// row may be the slot's next version, so it is left; every recorded row of the
+// slot is a version the erased row replaced, and goes with it.
+func TestDeletingAnUnstampedRowReleasesTheRecordedVersionsOfTheSlot(t *testing.T) {
+	content := NewContent()
+	ana := content.Member("ana")
+
+	oldest := content.PutFor("position/d-1", ana, "the body recorded first")
+	current := content.PutFor("position/d-1", ana, "the body the state names")
+	pending := content.PutFor("position/d-1", ana, "the body a later request is still recording")
+	content.recorded(4, oldest) // recorded before current's entry; current is not stamped yet
+
+	content.Delete(current)
+
+	if got := content.Text(oldest); got != "" {
+		t.Fatalf("deleting an unstamped current row left the recorded row it replaced behind: %q", got)
+	}
+	if got := content.Text(current); got != "" {
+		t.Fatalf("the row the state named survived deletion: %q", got)
+	}
+	if got := content.Text(pending); got != "the body a later request is still recording" {
+		t.Fatalf("deleting an unstamped row removed the later row whose order is unknown: %q", got)
+	}
+}
