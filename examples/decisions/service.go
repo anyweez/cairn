@@ -136,12 +136,12 @@ const replayTimeout = 5 * time.Second
 // asked about it after the fact. A request whose COMMIT response was lost is
 // told the outcome is unknown, and the shell keeps the row it stored because an
 // entry may name it (see forgetUnlessRecorded) — but it has no entry to stamp
-// the row with, so release would order that row by when it was stored, which is
-// not the order the ledger recorded the rows of that slot in. Asking again
-// under the same key settles it: the ledger answers from the entry the first
-// attempt recorded, or records the message if it never landed, so the row is
-// ordered by an entry either way. The caller still gets the error saying its own
-// attempt's outcome is unknown.
+// the row with, so release cannot order it by the entry that recorded it, and
+// the order it was stored in is not the order the ledger recorded the rows of
+// that slot in. Asking again under the same key settles it: the ledger answers
+// from the entry the first attempt recorded, or records the message if it never
+// landed, so the row is ordered by an entry either way. The caller still gets
+// the error saying its own attempt's outcome is unknown.
 func (s *Service) send(ctx context.Context, id string, msg Msg, refs ...Ref) error {
 	key := s.NewID("k-")
 	h, err := s.Register.Handle(ctx, id, msg, ledger.IdempotencyKey(key))
@@ -156,8 +156,8 @@ func (s *Service) send(ctx context.Context, id string, msg Msg, refs ...Ref) err
 	// The caller may have given up, which is one way the outcome became
 	// unknown, so the question runs detached from its cancellation. The
 	// connection that carried the commit may also still be gone; either way the
-	// answer is best effort, and a row left unstamped is kept and ordered by
-	// when it was stored.
+	// answer is best effort, and a row left unstamped is kept and ordered, among
+	// rows that carry no entry, by when it was stored.
 	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), replayTimeout)
 	defer cancel()
 	settled, _ := s.Register.Handle(settle, id, msg, ledger.IdempotencyKey(key))
