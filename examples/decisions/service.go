@@ -379,7 +379,19 @@ func (s *Service) Supersede(ctx context.Context, id, with, by string) error {
 // Get returns a decision's current state. Its words are not in the ledger: the
 // refs the state carries name rows of the register's own table, so read them
 // with Content.Text.
+//
+// A stream with no decision on it reads as the zero state, because Create and
+// Supersede need that reading internally. Here it means the id names no
+// decision — whether the stream does not exist or holds only refusals — so Get
+// answers with the register's NotFound refusal rather than an empty decision
+// and a nil error.
 func (s *Service) Get(ctx context.Context, id string) (State, error) {
 	loaded, err := s.Register.Load(ctx, id)
-	return loaded.State, err
+	if err != nil {
+		return loaded.State, err
+	}
+	if loaded.State.Status == Uncreated {
+		return loaded.State, &cairn.Refusal{Code: NotFound, Message: "no such decision"}
+	}
+	return loaded.State, nil
 }
