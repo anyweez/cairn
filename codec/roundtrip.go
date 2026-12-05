@@ -1,7 +1,6 @@
 package codec
 
 import (
-	"fmt"
 	"math"
 	"reflect"
 	"time"
@@ -47,64 +46,31 @@ func DifferencePath(a, b any) string {
 	if reflect.DeepEqual(a, b) {
 		return ""
 	}
-	return differencePath(reflect.ValueOf(a), reflect.ValueOf(b), "value", map[visit]bool{})
-}
-
-// differencePath narrows a pair EqualRoundTripped tells apart to the first
-// field, element or key that differs. It only descends where the value has a
-// narrower name to offer; a map's key comparison has no stable name, so a map
-// reports the map itself.
-func differencePath(a, b reflect.Value, path string, seen map[visit]bool) string {
-	if equalRoundTripValue(a, b, seen) {
+	av, bv := reflect.ValueOf(a), reflect.ValueOf(b)
+	if equalRoundTripValue(av, bv, map[visit]bool{}) {
 		return ""
 	}
-	if !a.IsValid() || !b.IsValid() {
+	return fieldDifference(av, bv, "value")
+}
+
+// fieldDifference names the first field EqualRoundTripped tells apart, walking
+// into nested structs. A difference inside a slice, map or pointer is named by
+// the field that holds it, because a field path is what the caller can act on.
+func fieldDifference(a, b reflect.Value, path string) string {
+	if !a.IsValid() || !b.IsValid() || a.Type() != b.Type() {
 		return path
 	}
 	a, b = readable(a), readable(b)
-	if a.Type() != b.Type() {
+	if a.Kind() != reflect.Struct {
 		return path
 	}
-	if _, ok := timeValue(a); ok {
-		return path
-	}
-	switch a.Kind() {
-	case reflect.Interface, reflect.Pointer:
-		if a.IsNil() || b.IsNil() {
-			return path
+	a, b = addressable(a), addressable(b)
+	for i := 0; i < a.NumField(); i++ {
+		field := path + "." + a.Type().Field(i).Name
+		if equalRoundTripValue(a.Field(i), b.Field(i), map[visit]bool{}) {
+			continue
 		}
-		if a.Kind() == reflect.Pointer {
-			k, ok := enter(seen, a)
-			if !ok {
-				return path
-			}
-			defer delete(seen, k)
-		}
-		return differencePath(a.Elem(), b.Elem(), path, seen)
-	case reflect.Struct:
-		a, b = addressable(a), addressable(b)
-		for i := 0; i < a.NumField(); i++ {
-			if p := differencePath(a.Field(i), b.Field(i), path+"."+a.Type().Field(i).Name, seen); p != "" {
-				return p
-			}
-		}
-	case reflect.Array, reflect.Slice:
-		if a.Len() != b.Len() {
-			return path
-		}
-		if a.Kind() == reflect.Slice {
-			k, ok := enter(seen, a)
-			if !ok {
-				return path
-			}
-			defer delete(seen, k)
-		}
-		a, b = addressable(a), addressable(b)
-		for i := 0; i < a.Len(); i++ {
-			if p := differencePath(a.Index(i), b.Index(i), fmt.Sprintf("%s[%d]", path, i), seen); p != "" {
-				return p
-			}
-		}
+		return fieldDifference(a.Field(i), b.Field(i), field)
 	}
 	return path
 }
