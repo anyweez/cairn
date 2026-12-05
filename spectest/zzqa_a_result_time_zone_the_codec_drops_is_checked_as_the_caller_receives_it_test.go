@@ -38,9 +38,6 @@ type zzqaResultZoneEvent struct{}
 
 type zzqaResultZoneEffect struct{}
 
-var zzqaResultZoneRule = spec.Rule{ID: "ZZ1", Kind: spec.Never, Status: spec.Established,
-	Statement: "A result records a time zone other than the one it returns with."}
-
 func zzqaResultZoneCodecs() *codec.Set[zzqaResultZoneMsg, zzqaResultZoneResult, zzqaResultZoneEvent, zzqaResultZoneEffect] {
 	msgs := codec.New[zzqaResultZoneMsg]()
 	codec.Register[zzqaResultZoneMsg](msgs, "zzqaResultZoneMsg", 1)
@@ -59,6 +56,11 @@ func zzqaResultZoneCodecs() *codec.Set[zzqaResultZoneMsg, zzqaResultZoneResult, 
 // "+0100", so the law is false for every value a caller actually receives.
 func TestAResultTimeZoneTheCodecDropsIsCheckedAsTheCallerReceivesIt(t *testing.T) {
 	at := time.Date(2026, time.March, 4, 5, 6, 7, 0, time.FixedZone("CET", 60*60))
+
+	// A fixture rule, declared in the function so the manifest tool does not
+	// read it as a rule of the library.
+	zzqaResultZoneRule := spec.Rule{ID: "ZZ1", Kind: spec.Never, Status: spec.Established,
+		Statement: "A result records a time zone other than the one it returns with."}
 
 	// Premise one: the checker really does hand the law the result Decide
 	// returned, and that result names CET.
