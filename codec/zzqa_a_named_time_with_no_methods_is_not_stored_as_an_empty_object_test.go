@@ -18,6 +18,7 @@ package codec_test
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -106,6 +107,9 @@ func TestANamedTimeWithNoMethodsIsRefusedWhereverTheWalkReachesIt(t *testing.T) 
 			}
 			if notStorable.Path != s.path {
 				t.Fatalf("path %q, want %q", notStorable.Path, s.path)
+			}
+			if !strings.Contains(notStorable.Why, "zzqaMethodlessTime") {
+				t.Fatalf("the refusal %q does not name the type json drops", notStorable.Why)
 			}
 		})
 	}

@@ -250,8 +250,11 @@ func checkStorable(v reflect.Value, path string, seen map[visit]bool) error {
 		// only through a marshaller, which the value does not have, so the
 		// value is refused here rather than walked as an ordinary struct.
 		if _, ok := carriedTime(v); ok {
+			// Name the type json is writing, not the interface it was reached
+			// through: a time in an `any` field would otherwise be refused as
+			// "a any".
 			return &NotStorableError{Path: path, Why: fmt.Sprintf(
-				"it is a %s, which carries a time but has no MarshalJSON or MarshalText of its own, so encoding/json writes it as {} and it would be read back as the zero time", v.Type())}
+				"it is a %s, which carries a time but has no MarshalJSON or MarshalText of its own, so encoding/json writes it as {} and it would be read back as the zero time", reflect.TypeOf(v.Interface()))}
 		}
 	}
 	switch v.Kind() {
