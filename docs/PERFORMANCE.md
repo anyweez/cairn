@@ -228,6 +228,11 @@ During a rolling deploy:
 - **Schema:** `Migrate` leaves alone a schema that a later release has
   already migrated, so old code keeps starting during the rollout and after
   a rollback. Migrations only add; none changes what an earlier release reads.
+  The migration that stores entry and outbox values as json is the exception
+  for an earlier release's `Rebuild` and `RebuildEntries`: they compare events
+  with a jsonb literal, which the json column has no operator for, so those
+  calls must be upgraded before they run against the migrated schema. Ordinary
+  reads and writes keep working.
 - **Snapshots:** they are kept per `StateVersion`, so old and new code don't
   evict each other's. A release that changes what `Evolve` computes must
   change `StateVersion` too: otherwise new code reuses old code's snapshot as

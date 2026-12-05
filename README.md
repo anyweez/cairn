@@ -262,8 +262,9 @@ divergences, err := accounts.VerifyAll(ctx) // would today's code decide the sam
   the same events gets the new one. A snapshot is stored as the bytes
   `json.Marshal` wrote, so a load returns exactly the state that was
   snapshotted; a state that could not be read back unchanged — text
-  `json.Marshal` would rewrite, or a NUL — is refused with a cairn error when
-  the snapshot is due, rather than stored as something else.
+  `json.Marshal` would rewrite, a NUL, or a field `encoding/json` does not
+  write such as an unexported one or one tagged `json:"-"` — is refused with a
+  cairn error when the snapshot is due, rather than stored as something else.
 - **Read your own writes.** An aggregate's `Views` are written from the
   stream's new state inside that transaction, so a caller that writes and then
   reads a view table sees its write. A view replaces a stream's rows from its
@@ -297,7 +298,11 @@ divergences, err := accounts.VerifyAll(ctx) // would today's code decide the sam
   transactions cannot deadlock. Locking a stream doesn't create it: a stream exists once its first
   entry is written, so one locked only to be read leaves nothing behind.
 - **Append-only entries,** enforced by a trigger. A CHECK constraint keeps
-  refusals free of events and effects.
+  refusals free of events and effects. Every entry column is stored as the
+  bytes `json.Marshal` wrote, so a retry, `ReadStream` and `Verify` see the
+  message, result, events, effects and metadata the decider produced rather
+  than a re-serialised version of them. An effect reaches its handler with the
+  same bytes, because the outbox keeps it the same way.
 - **No gaps for readers of the global log.** `ReadAll` and projections hold
   back entries from transactions that are still in flight until every older
   transaction has finished, so a reader never skips past an entry that

@@ -560,7 +560,7 @@ RETURNING position, txid::text`,
 			return nil
 		}, `
 INSERT INTO cairn.outbox (stream, seq, idx, kind, effect)
-SELECT $1, $2, i - 1, $3, effect::jsonb FROM unnest($4::text[]) WITH ORDINALITY AS t(effect, i)`,
+SELECT $1, $2, i - 1, $3, effect::json FROM unnest($4::text[]) WITH ORDINALITY AS t(effect, i)`,
 			stream.String(), e.Seq, stream.Kind, outbox)
 	}
 	l.seqs[stream.String()] = e.Seq
