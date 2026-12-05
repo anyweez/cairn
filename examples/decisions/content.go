@@ -57,14 +57,26 @@ type rowOwner struct {
 	recorded int64
 }
 
-// after reports whether o replaced p: the ledger recorded o after it recorded
-// p, so p is not the row a decision's state names. A row whose request recorded
-// nothing — one written straight through PutFor, or one whose entry could not
-// be learned — is ordered by when it was stored, which is all that is known of
-// it.
+// after reports whether o replaced p: whether a decision's state, which names
+// p, has moved on to o. Two rows the ledger recorded are ordered by their
+// entries, which is the order the state names them in. A row with no entry —
+// one written straight through PutFor, or one whose entry could not be learned
+// — is ordered by when it was stored, which is all that is known of it.
+//
+// A row with no entry is never taken to replace one that carries an entry. The
+// shell stores a request's row before the ledger records the message that names
+// it, so a stamped row stored earlier may be the older version while the
+// unstamped row being deleted is the one the state names; nothing then shows
+// that p was replaced, and release erases the whole slot rather than leave a
+// version of it behind (see Content.release). In the other direction p carries
+// an entry, and a row with none stored after it may be a later version whose
+// request is still being recorded, so the stored order still separates them.
 func (o rowOwner) after(p rowOwner) bool {
 	if o.recorded > 0 && p.recorded > 0 {
 		return o.recorded > p.recorded
+	}
+	if p.recorded == 0 && o.recorded > 0 {
+		return false
 	}
 	return o.seq > p.seq
 }

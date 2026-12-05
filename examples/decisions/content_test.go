@@ -182,3 +182,42 @@ func TestDeletingAnOlderRowLeavesTheRowsStoredAfterIt(t *testing.T) {
 		t.Fatalf("the row the state named survived deletion: %q", got)
 	}
 }
+
+// A row with no entry and a row that carries one are not ordered against each
+// other by when they were stored: the shell stores a row before the ledger
+// records the message that names it, and a row whose COMMIT response was lost
+// carries no stamp until the shell asks the ledger again. Deleting the row the
+// state names in that window must erase the whole slot. The row it replaced was
+// stored second and recorded first, so the stored order would call it the
+// replacement.
+func TestDeletingAnUnstampedCurrentRowReleasesTheSlot(t *testing.T) {
+	content := NewContent()
+	ana := content.Member("ana")
+	ben := content.Member("ben")
+
+	current := content.PutFor("position/d-1", ana, "the body the state names")
+	replaced := content.PutFor("position/d-1", ana, "the body the state replaced")
+	content.recorded(9, replaced) // recorded first; current's entry is not stamped yet
+
+	content.Delete(current)
+
+	if got := content.Text(current); got != "" {
+		t.Fatalf("the row the state named survived deletion: %q", got)
+	}
+	if got := content.Text(replaced); got != "" {
+		t.Fatalf("deleting an unstamped current row left the row it replaced behind: %q", got)
+	}
+
+	// The control: a row with no entry stored after the row being deleted may be
+	// a later version another request is still recording, so deleting a
+	// replaced row leaves it alone (the shape
+	// TestDeletingAReplacedTitleKeepsTheReplacement exercises through the
+	// shell).
+	old := content.PutFor("rationale/d-2", ana, "the old outcome")
+	kept := content.PutFor("rationale/d-2", ben, "the outcome another member stored")
+	content.recorded(10, old)
+	content.Delete(old)
+	if got := content.Text(kept); got != "the outcome another member stored" {
+		t.Fatalf("deleting a replaced row removed the later unstamped row another member stored: %q", got)
+	}
+}
