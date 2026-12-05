@@ -13,17 +13,17 @@ import (
 	"github.com/anyweez/cairn/ledger/ledgertest"
 )
 
-type zzqaEffect interface{ isZZQAEffect() }
+type zzqaDeliveredEffect interface{ isZZQADeliveredEffect() }
 
-// zzqaEffectValue carries the three shapes jsonb rewrites: opaque JSON bytes,
-// a number's own text, and the sign of zero.
-type zzqaEffectValue struct {
+// zzqaDeliveredEffectValue carries the three shapes jsonb rewrites: opaque JSON
+// bytes, a number's own text, and the sign of zero.
+type zzqaDeliveredEffectValue struct {
 	Raw json.RawMessage `json:"raw"`
 	Num json.Number     `json:"num"`
 	Neg float64         `json:"neg"`
 }
 
-func (zzqaEffectValue) isZZQAEffect() {}
+func (zzqaDeliveredEffectValue) isZZQADeliveredEffect() {}
 
 // An effect is written to cairn.outbox.effect, a jsonb column, and the
 // dispatcher decodes it from there before handing it to the handler. jsonb
@@ -44,24 +44,24 @@ func TestAnEffectHandlerGetsTheEffectTheDeciderReturned(t *testing.T) {
 	codec.Register[int](results, "total", 1)
 	events := codec.New[event]()
 	codec.Register[added](events, "added", 1)
-	effects := codec.New[zzqaEffect]()
-	codec.Register[zzqaEffectValue](effects, "zzqa_effect", 1)
+	effects := codec.New[zzqaDeliveredEffect]()
+	codec.Register[zzqaDeliveredEffectValue](effects, "zzqa_effect", 1)
 
-	want := zzqaEffectValue{
+	want := zzqaDeliveredEffectValue{
 		Raw: json.RawMessage(`{"b":2,"a":1}`),
 		Num: json.Number("1e2"),
 		Neg: math.Copysign(0, -1),
 	}
-	decider := cairn.Decider[counter, msg, int, event, zzqaEffect]{
+	decider := cairn.Decider[counter, msg, int, event, zzqaDeliveredEffect]{
 		Initial: func() counter { return counter{} },
-		Decide: func(_ counter, _ msg) cairn.Decision[int, event, zzqaEffect] {
-			return cairn.Accept[int, event, zzqaEffect](1, []event{added{1}}, want)
+		Decide: func(_ counter, _ msg) cairn.Decision[int, event, zzqaDeliveredEffect] {
+			return cairn.Accept[int, event, zzqaDeliveredEffect](1, []event{added{1}}, want)
 		},
 		Evolve: func(s counter, _ event) counter { return s },
 	}
-	agg := &ledger.Aggregate[counter, msg, int, event, zzqaEffect]{
+	agg := &ledger.Aggregate[counter, msg, int, event, zzqaDeliveredEffect]{
 		Store: store, Kind: "zzqa-outbox", Decider: decider,
-		Codecs: &codec.Set[msg, int, event, zzqaEffect]{
+		Codecs: &codec.Set[msg, int, event, zzqaDeliveredEffect]{
 			Messages: messages, Results: results, Events: events, Effects: effects,
 		},
 	}
@@ -69,11 +69,11 @@ func TestAnEffectHandlerGetsTheEffectTheDeciderReturned(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var got zzqaEffectValue
-	d := &ledger.Dispatcher[zzqaEffect]{
+	var got zzqaDeliveredEffectValue
+	d := &ledger.Dispatcher[zzqaDeliveredEffect]{
 		Store: store, Kind: "zzqa-outbox", Effects: effects,
-		Handle: func(_ context.Context, d ledger.Delivery[zzqaEffect]) error {
-			got = d.Effect.(zzqaEffectValue)
+		Handle: func(_ context.Context, d ledger.Delivery[zzqaDeliveredEffect]) error {
+			got = d.Effect.(zzqaDeliveredEffectValue)
 			return nil
 		},
 	}
