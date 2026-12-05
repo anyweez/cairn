@@ -391,7 +391,7 @@ func (s *Service) Get(ctx context.Context, id string) (State, error) {
 		return loaded.State, err
 	}
 	if loaded.State.Status == Uncreated {
-		return loaded.State, &cairn.Refusal{Code: NotFound, Message: "no such decision"}
+		return loaded.State, &cairn.Refusal{Code: NotFound, Message: noSuchDecision}
 	}
 	return loaded.State, nil
 }
