@@ -111,6 +111,18 @@ func TestEncodeRefusesANumberJSONBCannotStore(t *testing.T) {
 		"too many digits after the decimal point": {
 			v: numberField{N: "1e-16384"}, wantPath: "value.N",
 		},
+		"a zero mantissa with an exponent numeric refuses": {
+			v: numberField{N: "0e1073741824"}, wantPath: "value.N",
+		},
+		"the same with a fraction and a negative sign": {
+			v: numberField{N: "-0.0e1073741824"}, wantPath: "value.N",
+		},
+		"the same exponent too large to count": {
+			v: numberField{N: "0e9999999999999"}, wantPath: "value.N",
+		},
+		"a zero mantissa's refused exponent in an opaque payload": {
+			v: rawNumber{Payload: json.RawMessage(`{"n":0e1073741824}`)}, wantPath: "value.Payload",
+		},
 		"an array element names its index": {
 			v: numberSlice{Ns: []json.Number{"1", "1e200000"}}, wantPath: "value.Ns[1]",
 		},
@@ -173,7 +185,11 @@ func TestEncodeAcceptsNumbersJSONBCanStore(t *testing.T) {
 		"an ordinary fraction":                           numberField{N: "3.14"},
 		"the zero value, which json writes as 0":         numberField{N: ""},
 		"a zero moved left by a huge exponent":           numberField{N: "0e200000"},
-		"a number held in an any":                        numberAny{Extra: map[string]any{"n": json.Number("1e400")}},
+		"a zero at the exponent limit":                   numberField{N: "0e1073741823"},
+		"a zero at the exponent limit in an opaque payload": rawNumber{
+			Payload: json.RawMessage(`{"n":0e1073741823}`),
+		},
+		"a number held in an any": numberAny{Extra: map[string]any{"n": json.Number("1e400")}},
 		"a json.Number map key is quoted by json": numberKey{
 			M: map[json.Number]int{"1e200000": 1},
 		},
