@@ -831,10 +831,11 @@ const (
 	// 131072 digits before the decimal point and 16383 after it.
 	maxNumericIntegerDigits = 131072
 	maxNumericScale         = 16383
-	// numeric_in refuses an exponent at or past this magnitude, whatever the
+	// numeric_in refuses an exponent at or past this value, whatever the
 	// mantissa is. It is a limit on the exponent itself, applied before the
 	// mantissa is counted, so a zero mantissa is no exemption: 0e1073741823
-	// is storable and 0e1073741824 is not.
+	// is storable and 0e1073741824 is not. A negative exponent this large is
+	// already refused by the scale limit, which it exceeds by far.
 	maxNumericExponent = 1 << 30
 )
 
@@ -946,7 +947,7 @@ func checkJSONNumber(lit, path string) error {
 		// Trailing text: not a JSON number, so json.Marshal refuses it.
 		return nil
 	}
-	if exp >= maxNumericExponent || exp <= -maxNumericExponent {
+	if exp >= maxNumericExponent {
 		return notStorableExponent(lit, path)
 	}
 	fracLen := int64(fracEnd - fracStart)
