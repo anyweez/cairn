@@ -219,8 +219,11 @@ DELETE FROM cairn.outbox WHERE done_at IS NOT NULL`}},
 	// could see a different message, result, events or effects from the one the
 	// decider produced. json stores the text as written and returns it
 	// unchanged; every reader and writer of these columns already treats them as
-	// text, so a process on an earlier release keeps working across the change
-	// and after a rollback.
+	// text. A process on an earlier release keeps reading and writing these
+	// columns across the change and after a rollback; its Rebuild and
+	// RebuildEntries still compare events with a jsonb literal, which the json
+	// column has no operator for, so those two must be upgraded before they run
+	// against the migrated schema.
 	//
 	// The outbox's effect column moves with them: a handler is handed the effect
 	// from there, so an effect carrying opaque JSON or its own number text would

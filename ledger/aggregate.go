@@ -790,7 +790,7 @@ func (a *Aggregate[S, M, R, Ev, Ef]) queueEntry(b *Batch, l *locks, at Loaded[S]
 		// A refusal is not carried by a codec, so its text is checked here,
 		// the way Encode checks a message's. A code that is not valid UTF-8
 		// would no longer be what Verify compares and errors.Is matches, and a
-		// NUL cannot be represented in jsonb at all; either answers the
+		// NUL is refused as text the ledger will not keep; either answers the
 		// decider's refusal without an entry, rather than recording text that
 		// no longer says what it said. The refusal's message may be invalid
 		// UTF-8: it is stored as the U+FFFD json.Marshal substitutes, and the
