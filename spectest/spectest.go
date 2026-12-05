@@ -278,7 +278,9 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 			"refused %s but carried %d events and %d effects", decision.Refusal, len(decision.Events), len(decision.Effects)))
 
 		// The decision the ledger reports: its result and each of its events as
-		// the entry stores them, not as Decide returned them.
+		// the entry stores them. The laws and models are handed these values, so
+		// a rule about a result or an event is checked against the one every
+		// caller receives and every stream stores, not the one Decide returned.
 		stored := m.storedDecision(decision)
 
 		after := state
@@ -291,8 +293,10 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 		// the values it reads back: every event in its own envelope, decoded on
 		// its own. So two events that name one pointer, map or slice reach
 		// Evolve as two values, and a value the codec changes reaches it as the
-		// stored value. The decided events stay the ones D6 round-trips.
-		for _, e := range stored.Events {
+		// stored value. The decided events stay the ones D6 round-trips. The fold
+		// decodes its own copy: the transition below has one too, so an Evolve
+		// that writes through its event cannot change what a law or model sees.
+		for _, e := range m.storedEvents(decision.Events) {
 			mark := fingerprint(after)
 			next, ok := guard(func() S { return m.Decider.Evolve(after, e) })
 			j(Total, spec.Check(ok, "Evolve panicked on %+v: %v", e, next.panic))
@@ -310,7 +314,7 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 
 		m.checkCodecs(j, msg, decision)
 
-		tr := spec.Transition[S, M, R, Ev, Ef]{Before: state, Msg: on, Decision: decision, After: after}
+		tr := spec.Transition[S, M, R, Ev, Ef]{Before: state, Msg: on, Decision: stored, After: after}
 		for _, l := range m.Laws {
 			j(l.Rule, checked(func() spec.Verdict { return l.Check(clone(tr)) }))
 		}
@@ -318,7 +322,7 @@ func (m Machine[S, M, R, Ev, Ef]) run(rt *rapid.T, outer rapid.TB, rep *report) 
 			j(c.Rule, checked(func() spec.Verdict { return c.Check(clone(state), clone(on), clone(after)) }))
 		}
 		for i, r := range models {
-			for _, v := range r.step(on, decision.Result, decision.Refusal, after) {
+			for _, v := range r.step(on, stored.Result, stored.Refusal, after) {
 				j(m.Models[i].rule(), v)
 			}
 		}
@@ -435,10 +439,10 @@ func (m Machine[S, M, R, Ev, Ef]) storedEvents(decided []Ev) []Ev {
 // the entry: an accepted result and each event encoded into their own envelopes
 // and decoded back. A refused decision stores no result, so its result stays the
 // one Decide returned, as the ledger returns the zero R for a refusal. The
-// events are decoded afresh here, so the fold below and D5's replay each get
-// their own copies. A value the codec cannot store, or a machine with no codec,
-// is copied as Decide produced it, so the run still judges a transition and D6
-// reports the value that could not be stored.
+// result and each event are decoded afresh here, so a fold's or a law's write
+// cannot reach another's copy. A value the codec cannot store, or a machine with
+// no codec, is copied as Decide produced it, so the run still judges a
+// transition and D6 reports the value that could not be stored.
 func (m Machine[S, M, R, Ev, Ef]) storedDecision(d cairn.Decision[R, Ev, Ef]) cairn.Decision[R, Ev, Ef] {
 	stored := clone(d)
 	stored.Events = m.storedEvents(d.Events)
