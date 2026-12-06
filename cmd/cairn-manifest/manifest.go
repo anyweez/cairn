@@ -177,8 +177,9 @@ func Extract(dir string, patterns ...string) (*Manifest, error) {
 // guess -- an unresolved field renders as "invalid type", and a registration
 // the checker could not instantiate has no type arguments at all.
 //
-// Both loads the tool performs go through here: the inherited build's, and the
-// build that includes a file the inherited one left out.
+// Only the inherited build is loaded. A file a build constraint excludes is read
+// without a type checker by refuseConstrainedSpec, which refuses one that
+// declares anything the manifest records; its type errors never reach here.
 //
 // A package carrying errors is reported with the go command's own diagnosis of
 // a dependency it could not resolve as well as the type checker's: a go.mod

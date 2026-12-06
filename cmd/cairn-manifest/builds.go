@@ -208,7 +208,11 @@ func (x *extractor) varItems(d *ast.GenDecl, local map[string]string, idx *declI
 			}
 			kind := idx.specKind(pkgKey, local, vs.Type)
 			if kind == "" {
-				kind = idx.valueKind(pkgKey, local, value)
+				w := &declWalk{seen: map[string]bool{}}
+				kind = idx.valueKind(pkgKey, local, value, w)
+				if kind == "" && w.cycle {
+					items = append(items, fmt.Sprintf("declares var %s, whose initializer refers back to itself, so whether it declares a rule or table cannot be told", ident.Name))
+				}
 			}
 			switch kind {
 			case "rule":
@@ -339,6 +343,17 @@ type pkgDecls struct {
 	types   map[string]decl
 	funcs   map[string]decl
 	methods map[string]map[string]decl // receiver type name -> method name
+}
+
+// declWalk is the set of declarations a value walk has entered, and whether a
+// declaration referred back to one already on that path. A constrained file is
+// read without a type checker, so its package-level declarations are the only
+// source of their own types: a var whose initializer calls a method on itself
+// (`var X = X.A()`) would follow the same declaration forever. The walk stops
+// at the repeat and the file is refused instead.
+type declWalk struct {
+	seen  map[string]bool
+	cycle bool
 }
 
 // decl is one package-level declaration, with the package and imports of the
@@ -557,8 +572,9 @@ func (i *declIndex) specKindIn(pkgKey string, local map[string]string, e ast.Exp
 // valueKind names what a package-level var's value declares: "rule" for a
 // spec.Rule literal, a var of that type or a call whose declaration returns
 // one, and "table" for a direct fsm.New call or a call whose declaration
-// returns an fsm.Table.
-func (i *declIndex) valueKind(pkgKey string, local map[string]string, e ast.Expr) string {
+// returns an fsm.Table. w records a value that refers back to itself, which the
+// walk stops at and the caller refuses.
+func (i *declIndex) valueKind(pkgKey string, local map[string]string, e ast.Expr, w *declWalk) string {
 	switch v := e.(type) {
 	case *ast.CompositeLit:
 		return i.specKind(pkgKey, local, v.Type)
@@ -566,7 +582,7 @@ func (i *declIndex) valueKind(pkgKey string, local map[string]string, e ast.Expr
 		if namedExpr(v.Fun, local, fsmPath, "New") {
 			return "table"
 		}
-		if d, ok := i.funcResult(pkgKey, local, v.Fun); ok {
+		if d, ok := i.funcResult(pkgKey, local, v.Fun, w); ok {
 			return i.specKind(d.pkg, d.local, d.typ)
 		}
 	case *ast.Ident:
@@ -598,7 +614,7 @@ func (i *declIndex) varKind(pkgKey string, local map[string]string, e ast.Expr) 
 // funcResult returns the declaration of the function or method a call names.
 // A method is followed through its receiver's type, so a rule a helper method
 // builds is classified like one a package-level function builds.
-func (i *declIndex) funcResult(pkgKey string, local map[string]string, fun ast.Expr) (decl, bool) {
+func (i *declIndex) funcResult(pkgKey string, local map[string]string, fun ast.Expr, w *declWalk) (decl, bool) {
 	fun = unwrapInstantiation(fun)
 	if key, name, ok := i.resolveName(pkgKey, local, fun); ok {
 		if pkg := i.pkgs[key]; pkg != nil {
@@ -615,7 +631,7 @@ func (i *declIndex) funcResult(pkgKey string, local map[string]string, fun ast.E
 		// A package's function, already looked up above.
 		return decl{}, false
 	}
-	key, name, ok := i.receiverType(pkgKey, local, sel.X)
+	key, name, ok := i.receiverType(pkgKey, local, sel.X, w)
 	if !ok {
 		return decl{}, false
 	}
@@ -630,10 +646,10 @@ func (i *declIndex) funcResult(pkgKey string, local map[string]string, fun ast.E
 // receiverType names the type a method selector's receiver has: a package-level
 // var's declared type, a call's result type, a composite literal's type, or a
 // type name written for a method expression.
-func (i *declIndex) receiverType(pkgKey string, local map[string]string, e ast.Expr) (string, string, bool) {
+func (i *declIndex) receiverType(pkgKey string, local map[string]string, e ast.Expr, w *declWalk) (string, string, bool) {
 	switch v := e.(type) {
 	case *ast.CallExpr:
-		d, ok := i.funcResult(pkgKey, local, v.Fun)
+		d, ok := i.funcResult(pkgKey, local, v.Fun, w)
 		if !ok {
 			return "", "", false
 		}
@@ -654,9 +670,15 @@ func (i *declIndex) receiverType(pkgKey string, local map[string]string, e ast.E
 			return i.namedType(d.pkg, d.local, d.typ)
 		}
 		// A var written without a type takes it from its initializer.
+		marked := key + " " + name
+		if w.seen[marked] {
+			w.cycle = true
+			return "", "", false
+		}
+		w.seen[marked] = true
 		switch v := d.value.(type) {
 		case *ast.CallExpr:
-			return i.receiverType(d.pkg, d.local, v)
+			return i.receiverType(d.pkg, d.local, v, w)
 		case *ast.CompositeLit:
 			return i.namedType(d.pkg, d.local, v.Type)
 		}
