@@ -938,6 +938,12 @@ const (
 	// 131072 digits before the decimal point and 16383 after it.
 	maxNumericIntegerDigits = 131072
 	maxNumericScale         = 16383
+	// numeric_in refuses an exponent at or past this value, whatever the
+	// mantissa is. It is a limit on the exponent itself, applied before the
+	// mantissa is counted, so a zero mantissa is no exemption: 0e1073741823
+	// is storable and 0e1073741824 is not. A negative exponent this large is
+	// already refused by the scale limit, which it exceeds by far.
+	maxNumericExponent = 1 << 30
 )
 
 // checkMarshalledNumbers refuses a JSON number in data that jsonb cannot
@@ -979,13 +985,15 @@ func checkMarshalledNumbers(data []byte, path string) error {
 // which json.Marshal writes as 0. A literal that is not a JSON number is
 // accepted: json.Marshal refuses it, so there is no entry to keep.
 //
-// jsonb parses the literal into Postgres numeric, whose two limits are
+// jsonb parses the literal into Postgres numeric, whose limits are
 // independent. The scale is the fraction's length less the exponent, floored
 // at zero, and trailing zeros count because numeric keeps the scale it was
 // given; a negative exponent moves zeros into the fraction, which is why
 // 1e-16384 is refused. The digits before the decimal point are the literal's
 // significant digits, shifted by the exponent, so a zero mantissa has none
-// however large its exponent: 0e200000 is storable and 0e-16384 is not.
+// however large its exponent: 0e200000 is storable. The exponent itself is
+// bounded too, and that limit numeric_in applies before the mantissa matters,
+// so 0e1073741824 is not storable however few significant digits it has.
 func checkJSONNumber(lit, path string) error {
 	i := 0
 	if i < len(lit) && lit[i] == '-' {
@@ -1046,6 +1054,9 @@ func checkJSONNumber(lit, path string) error {
 		// Trailing text: not a JSON number, so json.Marshal refuses it.
 		return nil
 	}
+	if exp >= maxNumericExponent {
+		return notStorableExponent(lit, path)
+	}
 	fracLen := int64(fracEnd - fracStart)
 	if fracLen-exp > maxNumericScale {
 		return notStorableNumber(lit, path)
@@ -1075,14 +1086,27 @@ func numberDigits(intPart, frac string) (zero bool, significant int64) {
 // notStorableNumber refuses a number literal jsonb cannot hold, showing enough
 // of it to identify the value without repeating a payload that may be huge.
 func notStorableNumber(lit, path string) error {
-	const shown = 40
-	digits := lit
-	if len(digits) > shown {
-		digits = digits[:shown] + "..."
-	}
 	return &NotStorableError{Path: path, Why: fmt.Sprintf(
 		"it is the JSON number %s, which jsonb cannot store: numeric holds at most %d digits before the decimal point and %d after it",
-		digits, maxNumericIntegerDigits, maxNumericScale)}
+		numberExcerpt(lit), maxNumericIntegerDigits, maxNumericScale)}
+}
+
+// notStorableExponent refuses a literal whose exponent numeric_in rejects
+// before it looks at the mantissa, so the digit limits are not what stops it.
+func notStorableExponent(lit, path string) error {
+	return &NotStorableError{Path: path, Why: fmt.Sprintf(
+		"it is the JSON number %s, which jsonb cannot store: numeric refuses an exponent at or past %d",
+		numberExcerpt(lit), maxNumericExponent)}
+}
+
+// numberExcerpt is enough of a number literal to identify the value without
+// repeating a payload that may be huge.
+func numberExcerpt(lit string) string {
+	const shown = 40
+	if len(lit) > shown {
+		return lit[:shown] + "..."
+	}
+	return lit
 }
 
 // isJSONNumberDigit reports whether c is a decimal digit of a JSON number.
