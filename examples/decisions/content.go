@@ -76,6 +76,10 @@ type memberHold struct {
 	name    string
 	users   int
 	durable bool
+	// erased records that a deletion request destroyed the mapping while
+	// requests were still holding it. They may store text under the id after
+	// that, so the rows go when the last of them finishes; see Forget and done.
+	erased bool
 }
 
 // NewContent returns an empty table.
@@ -297,6 +301,10 @@ func (c *Content) mint(name string) (Member, bool) {
 // has used — a success, a recorded refusal, or a ledger error that leaves the
 // outcome open — is kept for good; a row only unrecorded requests have held is
 // released when the last of them finishes.
+//
+// A hold a deletion request erased is different: the mapping is already gone,
+// and this request may have stored text after that under the erased id. Those
+// rows are erased too, because nothing else points at them; see Forget.
 func (c *Content) done(id Member, recorded bool) {
 	if id == "" {
 		return
@@ -305,6 +313,14 @@ func (c *Content) done(id Member, recorded bool) {
 	defer c.mu.Unlock()
 	row, ok := c.held[id]
 	if !ok {
+		return
+	}
+	if row.erased {
+		c.forgetRows(id)
+		row.users--
+		if row.users == 0 {
+			delete(c.held, id)
+		}
 		return
 	}
 	if recorded {
@@ -331,6 +347,12 @@ func (c *Content) Name(id Member) string {
 // the link from their name to their id, and the name itself. The ledger is
 // untouched and keeps the member id it always had, which is the arrangement
 // docs/REDACTION.md describes.
+//
+// A request that had already resolved the id still holds it, and may store more
+// text under it before it finishes (see resolve). The mapping is destroyed
+// now — a request that starts later mints a new id — and the hold is kept,
+// marked erased, so those rows are deleted when the last holder finishes rather
+// than left under an id no name maps to.
 func (c *Content) Forget(id Member) {
 	if id == "" {
 		return
@@ -341,7 +363,20 @@ func (c *Content) Forget(id Member) {
 		delete(c.ids, name)
 		delete(c.names, id)
 	}
-	delete(c.held, id)
+	c.forgetRows(id)
+	if row, ok := c.held[id]; ok {
+		row.erased = true
+		if row.users == 0 {
+			delete(c.held, id)
+		}
+	}
+}
+
+// forgetRows deletes every row of text a member's requests stored. It does not
+// release the slots the rows belong to: the other members' rows of a slot are
+// theirs, and an erased row is not the version a state names. c.mu must be
+// held.
+func (c *Content) forgetRows(id Member) {
 	for ref, owner := range c.owner {
 		if owner.member == id {
 			delete(c.text, ref)

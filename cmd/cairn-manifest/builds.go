@@ -77,7 +77,7 @@ func (x *extractor) refuseConstrainedSpec(dir string, patterns []string) {
 			x.errs = append(x.errs, fmt.Sprintf("%s: %s: cannot be read, so whether it declares a rule, table or stored shape cannot be told: %v", x.rel(path), constraint, parseErrs[path]))
 			continue
 		}
-		items := x.constrainedItems(f, x.packagePathOf(filepath.Dir(path)), strings.HasSuffix(path, "_test.go"), idx, packageKey(path, f))
+		items := x.constrainedItems(f, x.importPathOf(path, f), strings.HasSuffix(path, "_test.go"), idx, packageKey(path, f))
 		slices.Sort(items)
 		for _, item := range slices.Compact(items) {
 			x.errs = append(x.errs, fmt.Sprintf("%s: %s: %s", x.rel(path), constraint, item))
@@ -219,6 +219,8 @@ func (x *extractor) varItems(d *ast.GenDecl, local map[string]string, idx *declI
 				items = append(items, "declares rule "+ident.Name)
 			case "table":
 				items = append(items, "declares table "+pkg+"."+ident.Name)
+			case "?":
+				items = append(items, fmt.Sprintf("declares %s, which a generic helper's type parameter makes it impossible to tell apart from a rule or a table", ident.Name))
 			}
 		}
 	}
@@ -333,6 +335,12 @@ func namedExpr(e ast.Expr, local map[string]string, pkg, name string) bool {
 type declIndex struct {
 	pkgs   map[string]*pkgDecls
 	byPath map[string]string
+	// x is the extractor the scan belongs to, which resolves and caches the
+	// directory an imported package lives in.
+	x *extractor
+	// tried records the import paths whose package source has been read, so a
+	// name that does not resolve is not looked for twice.
+	tried map[string]bool
 }
 
 // pkgDecls holds one package's declarations, keyed by name.
@@ -341,7 +349,7 @@ type pkgDecls struct {
 	consts  map[string][]decl // a name declared once per build has one per file
 	vars    map[string]decl
 	types   map[string]decl
-	funcs   map[string]decl
+	funcs   map[string][]decl
 	methods map[string]map[string]decl // receiver type name -> method name
 }
 
@@ -365,12 +373,19 @@ type decl struct {
 	typ   ast.Expr // a var's or function result's declared type, or a type's body
 	value ast.Expr // a constant's value, or a var's initializer
 	alias bool     // the type declaration writes `type X = ...`
+	// typeParams names a function's type parameters, and paramTypes lists its
+	// parameter types one per argument position. A helper whose result is one
+	// of its type parameters is classified from the argument the caller
+	// supplies at that position: the result type alone is the parameter, not
+	// the rule or table the call site instantiates it with.
+	typeParams map[string]bool
+	paramTypes []ast.Expr
 }
 
 // declIndex builds the declaration index for the parsed trees. A file that did
 // not parse contributes nothing; it is refused by the scan itself.
 func (x *extractor) declIndex(files []string, trees map[string]*ast.File) *declIndex {
-	idx := &declIndex{pkgs: map[string]*pkgDecls{}, byPath: map[string]string{}}
+	idx := &declIndex{pkgs: map[string]*pkgDecls{}, byPath: map[string]string{}, x: x, tried: map[string]bool{}}
 	for _, path := range files {
 		f := trees[path]
 		if f == nil {
@@ -410,7 +425,7 @@ func (i *declIndex) pkg(key string) *pkgDecls {
 	if pkg == nil {
 		pkg = &pkgDecls{
 			consts: map[string][]decl{}, vars: map[string]decl{},
-			types: map[string]decl{}, funcs: map[string]decl{},
+			types: map[string]decl{}, funcs: map[string][]decl{},
 			methods: map[string]map[string]decl{},
 		}
 		i.pkgs[key] = pkg
@@ -456,9 +471,12 @@ func (i *declIndex) declare(pkg *pkgDecls, key string, f *ast.File, local map[st
 			if d.Name == nil || d.Type == nil || d.Type.Results == nil || d.Type.Results.NumFields() != 1 {
 				continue
 			}
-			result := decl{pkg: key, local: local, typ: d.Type.Results.List[0].Type}
+			result := decl{
+				pkg: key, local: local, typ: d.Type.Results.List[0].Type,
+				typeParams: funcTypeParams(d.Type), paramTypes: funcParamTypes(d.Type),
+			}
 			if d.Recv == nil {
-				pkg.funcs[d.Name.Name] = result
+				pkg.funcs[d.Name.Name] = append(pkg.funcs[d.Name.Name], result)
 				continue
 			}
 			for _, field := range d.Recv.List {
@@ -511,7 +529,9 @@ func (i *declIndex) declareConsts(pkg *pkgDecls, key string, local map[string]st
 
 // resolve names the package and declaration an expression refers to: an
 // unqualified name in its own package, or a selector through the name its file
-// imports another package by.
+// imports another package by. An import the index has not read yet is loaded
+// from its package's source, so a helper or an alias the module imports is
+// classified like one it declares.
 func (i *declIndex) resolve(pkgKey string, local map[string]string, e ast.Expr) (string, string, bool) {
 	switch v := e.(type) {
 	case *ast.Ident:
@@ -527,11 +547,77 @@ func (i *declIndex) resolve(pkgKey string, local map[string]string, e ast.Expr) 
 		}
 		key, ok := i.byPath[path]
 		if !ok {
-			return "", "", false
+			key, ok = i.loadPackage(path)
+			if !ok {
+				return "", "", false
+			}
 		}
 		return key, v.Sel.Name, true
 	}
 	return "", "", false
+}
+
+// loadPackage reads an imported package's declarations into the index, so a
+// constrained file that builds a rule or table through a helper from another
+// module, or writes one through that module's alias of spec.Rule, is refused
+// instead of silently recorded as declaring nothing.
+//
+// The package's ordinary Go files are read, which is the same syntax the scan
+// reads for the module's own packages; a dependency's test files are its tests,
+// not the spec of the module being read. A package the go command cannot
+// resolve has no declarations to offer and is left unresolved.
+func (i *declIndex) loadPackage(importPath string) (string, bool) {
+	if i.tried[importPath] {
+		return "", false
+	}
+	i.tried[importPath] = true
+	dir, ok := i.x.packageDir(importPath)
+	if !ok {
+		return "", false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	key := "import " + importPath
+	pkg := i.pkg(key)
+	pkg.path = importPath
+	i.byPath[importPath] = key
+	for _, e := range entries {
+		name := e.Name()
+		if !isGoFile(name) || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(dir, name), nil, parser.SkipObjectResolution)
+		if err != nil {
+			continue
+		}
+		i.declare(pkg, key, f, localImports(f))
+	}
+	return key, true
+}
+
+// packageDir names the directory the go command resolves an imported package
+// to, which is what lets the constrained-file scan read a helper or an alias
+// that lives outside the module. The answer is cached: one scan asks once per
+// package. An import the go command cannot resolve has no directory, and the
+// declaration that named it stays unresolved.
+func (x *extractor) packageDir(importPath string) (string, bool) {
+	if dir, ok := x.pkgDirs[importPath]; ok {
+		return dir, dir != ""
+	}
+	cmd := exec.Command("go", "list", "-e", "-f", "{{.Dir}}", "--", importPath)
+	cmd.Dir = x.dir
+	out, err := cmd.Output()
+	dir := ""
+	if err == nil {
+		dir = strings.TrimSpace(string(out))
+	}
+	if x.pkgDirs == nil {
+		x.pkgDirs = map[string]string{}
+	}
+	x.pkgDirs[importPath] = dir
+	return dir, dir != ""
 }
 
 // specKind names the spec declaration a type expression denotes: "rule" for
@@ -572,9 +658,20 @@ func (i *declIndex) specKindIn(pkgKey string, local map[string]string, e ast.Exp
 // valueKind names what a package-level var's value declares: "rule" for a
 // spec.Rule literal, a var of that type or a call whose declaration returns
 // one, and "table" for a direct fsm.New call or a call whose declaration
-// returns an fsm.Table. w records a value that refers back to itself, which the
-// walk stops at and the caller refuses.
+// returns an fsm.Table. "?" means the value reads through a generic helper's
+// type parameter that the call site does not fix, so the scan cannot tell what
+// it declares. w records a declaration the walk came back to, which stops it
+// and refuses the file instead of following the one declaration forever.
 func (i *declIndex) valueKind(pkgKey string, local map[string]string, e ast.Expr, w *declWalk) string {
+	return i.valueKindAt(pkgKey, local, e, 0, w)
+}
+
+func (i *declIndex) valueKindAt(pkgKey string, local map[string]string, e ast.Expr, depth int, w *declWalk) string {
+	// A helper that calls itself through its result type would otherwise be
+	// followed forever; nothing this deep is a declaration the scan can state.
+	if depth > 32 {
+		return ""
+	}
 	switch v := e.(type) {
 	case *ast.CompositeLit:
 		return i.specKind(pkgKey, local, v.Type)
@@ -583,7 +680,12 @@ func (i *declIndex) valueKind(pkgKey string, local map[string]string, e ast.Expr
 			return "table"
 		}
 		if d, ok := i.funcResult(pkgKey, local, v.Fun, w); ok {
-			return i.specKind(d.pkg, d.local, d.typ)
+			if kind := i.specKind(d.pkg, d.local, d.typ); kind != "" {
+				return kind
+			}
+			if kind, isParam := i.typeParamArgKind(pkgKey, local, d, v, depth, w); isParam {
+				return kind
+			}
 		}
 	case *ast.Ident:
 		return i.varKind(pkgKey, local, v)
@@ -591,6 +693,75 @@ func (i *declIndex) valueKind(pkgKey string, local map[string]string, e ast.Expr
 		return i.varKind(pkgKey, local, v)
 	}
 	return ""
+}
+
+// typeParamArgKind names what a call declares when the helper's result type is
+// one of its own type parameters. The declared result is then the parameter,
+// not the rule or table the call site supplies for it, so the argument at that
+// parameter's position is the value the manifest would record. It reports
+// whether the result was a type parameter at all; a parameter no argument
+// position fixes is "?" rather than a silent "declares nothing".
+func (i *declIndex) typeParamArgKind(pkgKey string, local map[string]string, d decl, call *ast.CallExpr, depth int, w *declWalk) (string, bool) {
+	name := typeParamIdent(d.typ)
+	if name == "" || !d.typeParams[name] {
+		return "", false
+	}
+	if call.Ellipsis.IsValid() {
+		return "?", true
+	}
+	for n, typ := range d.paramTypes {
+		if n >= len(call.Args) {
+			break
+		}
+		if typeParamIdent(typ) == name {
+			return i.valueKindAt(pkgKey, local, call.Args[n], depth+1, w), true
+		}
+	}
+	return "?", true
+}
+
+// typeParamIdent names the type a parameterised helper writes for an argument
+// or its result, or "" when the expression is not a bare name.
+func typeParamIdent(e ast.Expr) string {
+	id, ok := unwrapType(e).(*ast.Ident)
+	if !ok {
+		return ""
+	}
+	return id.Name
+}
+
+// funcTypeParams names a function's type parameters.
+func funcTypeParams(ft *ast.FuncType) map[string]bool {
+	if ft.TypeParams == nil {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, field := range ft.TypeParams.List {
+		for _, name := range field.Names {
+			out[name.Name] = true
+		}
+	}
+	return out
+}
+
+// funcParamTypes lists a function's parameter types one per argument position,
+// so a call's arguments line up with the type signature a type-parameter result
+// is followed through.
+func funcParamTypes(ft *ast.FuncType) []ast.Expr {
+	if ft.Params == nil {
+		return nil
+	}
+	var out []ast.Expr
+	for _, field := range ft.Params.List {
+		n := len(field.Names)
+		if n == 0 {
+			n = 1
+		}
+		for range n {
+			out = append(out, field.Type)
+		}
+	}
+	return out
 }
 
 // varKind names what a package-level var's declared type denotes, for a value
@@ -611,6 +782,21 @@ func (i *declIndex) varKind(pkgKey string, local map[string]string, e ast.Expr) 
 	return i.specKind(d.pkg, d.local, d.typ)
 }
 
+// specDeclaration picks the declaration of a function name that some build
+// reads as a rule or a table. A helper declared once per platform can return a
+// rule in one build and something else in another; a constrained file that
+// calls it declares the rule in that build, so the reading that names a spec is
+// the one the manifest cannot state. When no declaration is a spec, the first
+// is as good as another for answering "not a rule or a table".
+func (i *declIndex) specDeclaration(decls []decl) decl {
+	for _, d := range decls {
+		if i.specKind(d.pkg, d.local, d.typ) != "" {
+			return d
+		}
+	}
+	return decls[0]
+}
+
 // funcResult returns the declaration of the function or method a call names.
 // A method is followed through its receiver's type, so a rule a helper method
 // builds is classified like one a package-level function builds.
@@ -618,8 +804,8 @@ func (i *declIndex) funcResult(pkgKey string, local map[string]string, fun ast.E
 	fun = unwrapInstantiation(fun)
 	if key, name, ok := i.resolveName(pkgKey, local, fun); ok {
 		if pkg := i.pkgs[key]; pkg != nil {
-			if d, ok := pkg.funcs[name]; ok {
-				return d, true
+			if decls := pkg.funcs[name]; len(decls) > 0 {
+				return i.specDeclaration(decls), true
 			}
 		}
 	}

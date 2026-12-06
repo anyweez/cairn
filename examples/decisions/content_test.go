@@ -247,3 +247,83 @@ func TestDeletingAnUnstampedRowReleasesTheRecordedVersionsOfTheSlot(t *testing.T
 		t.Fatalf("deleting an unstamped row removed the later row whose order is unknown: %q", got)
 	}
 }
+
+// A deletion request destroys the mapping while a request already holds the id
+// (resolve), and that request may store more text under it before it finishes.
+// Forget keeps the hold, marked erased, so the rows that request stored are
+// deleted when it is done — and a request that starts after the deletion mints
+// a new id whose mapping the erased hold's done must not touch.
+func TestForgetErasesRowsARequestStoresAfterIt(t *testing.T) {
+	content := NewContent()
+	ana := content.resolve("ana")
+	if ana == "" {
+		t.Fatal("resolve minted no member id, so this test proves nothing")
+	}
+
+	// Stored before the deletion request: gone with it.
+	before := content.PutFor("title/d-1", ana, "Ship the beta?")
+	content.Forget(ana)
+	if got := content.Text(before); got != "" {
+		t.Fatalf("the deletion request left the row stored before it: %q", got)
+	}
+
+	// The request is still in flight and stores more under the erased id.
+	after := content.PutFor("option/d-1/o-1", ana, "yes")
+
+	// A request that starts after the deletion is a different member, and its
+	// rows are its own.
+	later := content.resolve("ana")
+	if later == ana {
+		t.Fatalf("a request starting after the deletion was attributed to the erased id %q", ana)
+	}
+	kept := content.PutFor("position/d-1/"+string(later), later, "she can support it")
+
+	// The erased request records successfully, the outcome that would keep a
+	// member row for good if the mapping had not been destroyed.
+	content.done(ana, true)
+
+	if got := content.Text(after); got != "" {
+		t.Fatalf("the request in flight during the deletion left its row behind: %q", got)
+	}
+	if got := content.Name(ana); got != "" {
+		t.Fatalf("the erased id still resolves to a name: %q", got)
+	}
+	if got := content.Name(later); got != "ana" {
+		t.Fatalf("the erased hold's done destroyed the later request's mapping: %q", got)
+	}
+	if got := content.Text(kept); got != "she can support it" {
+		t.Fatalf("the erased hold's done erased the later request's row: %q", got)
+	}
+	content.done(later, true)
+}
+
+// Two requests of the same person can be in flight when the deletion request
+// lands, so the erased hold must outlive the first of them: dropping it there
+// would leave the second request's later text sweepless, which is the same
+// defect one holder down.
+func TestForgetKeepsAnErasedHoldUntilTheLastHolderFinishes(t *testing.T) {
+	content := NewContent()
+	first := content.resolve("ana")
+	second := content.resolve("ana")
+	if first == "" || first != second {
+		t.Fatalf("the two requests do not share the member id: %q and %q", first, second)
+	}
+
+	content.Forget(first)
+	content.done(first, true)
+
+	// The second holder is still using the id, so its text is stored under it
+	// after the first holder's done has already swept the rows stored so far.
+	storedSecond := content.PutFor("option/d-1/o-1", second, "yes")
+	if got := content.Text(storedSecond); got != "yes" {
+		t.Fatalf("the row stored after the deletion was not stored: %q", got)
+	}
+	content.done(second, false)
+
+	if got := content.Text(storedSecond); got != "" {
+		t.Fatalf("the last holder's done left the row stored after the deletion behind: %q", got)
+	}
+	if got := content.Name(first); got != "" {
+		t.Fatalf("the erased id still resolves to a name: %q", got)
+	}
+}
