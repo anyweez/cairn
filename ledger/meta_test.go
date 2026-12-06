@@ -137,19 +137,36 @@ func TestMetadataReadFromAContextIsACopy(t *testing.T) {
 }
 
 // A retry is answered from the first entry before its metadata is checked, so
-// one that lost the request's metadata still gets the answer.
+// one that lost the request's metadata still gets the answer on a store that
+// does not require an actor. On a store that does, the same absence is the
+// unauthenticated request such a store exists to refuse, and a key never
+// stands in for that identity check.
 func TestARetryWithoutMetadataGetsTheFirstAnswer(t *testing.T) {
 	t.Parallel()
-	agg := newCounter(t)
-	agg.Store = ledgertest.NewStore(t, ledger.RequireActor(true))
-	as := ledger.ContextWithMeta(ctx, ledger.Meta{Actor: "u_ana"})
-	if _, err := agg.Handle(as, "a", add{1, 10}, ledger.IdempotencyKey("k")); err != nil {
-		t.Fatal(err)
-	}
-	h, err := agg.Handle(ctx, "a", add{1, 10}, ledger.IdempotencyKey("k"))
-	if err != nil || !h.Duplicate || h.Result != 1 {
-		t.Fatalf("want the first answer, got %+v %v", h, err)
-	}
+	t.Run("the store does not require an actor", func(t *testing.T) {
+		t.Parallel()
+		agg := newCounter(t)
+		as := ledger.ContextWithMeta(ctx, ledger.Meta{Actor: "u_ana"})
+		if _, err := agg.Handle(as, "a", add{1, 10}, ledger.IdempotencyKey("k")); err != nil {
+			t.Fatal(err)
+		}
+		h, err := agg.Handle(ctx, "a", add{1, 10}, ledger.IdempotencyKey("k"))
+		if err != nil || !h.Duplicate || h.Result != 1 {
+			t.Fatalf("want the first answer, got %+v %v", h, err)
+		}
+	})
+	t.Run("the store requires one", func(t *testing.T) {
+		t.Parallel()
+		agg := newCounter(t)
+		agg.Store = ledgertest.NewStore(t, ledger.RequireActor(true))
+		as := ledger.ContextWithMeta(ctx, ledger.Meta{Actor: "u_ana"})
+		if _, err := agg.Handle(as, "a", add{1, 10}, ledger.IdempotencyKey("k")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := agg.Handle(ctx, "a", add{1, 10}, ledger.IdempotencyKey("k")); !errors.Is(err, ledger.ErrNoActor) {
+			t.Fatalf("want ErrNoActor for an anonymous retry, got %v", err)
+		}
+	})
 }
 
 func TestARetryKeepsTheFirstMessagesMetadata(t *testing.T) {
