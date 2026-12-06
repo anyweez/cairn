@@ -296,3 +296,34 @@ func TestForgetErasesRowsARequestStoresAfterIt(t *testing.T) {
 	}
 	content.done(later, true)
 }
+
+// Two requests of the same person can be in flight when the deletion request
+// lands, so the erased hold must outlive the first of them: dropping it there
+// would leave the second request's later text sweepless, which is the same
+// defect one holder down.
+func TestForgetKeepsAnErasedHoldUntilTheLastHolderFinishes(t *testing.T) {
+	content := NewContent()
+	first := content.resolve("ana")
+	second := content.resolve("ana")
+	if first == "" || first != second {
+		t.Fatalf("the two requests do not share the member id: %q and %q", first, second)
+	}
+
+	content.Forget(first)
+	content.done(first, true)
+
+	// The second holder is still using the id, so its text is stored under it
+	// after the first holder's done has already swept the rows stored so far.
+	storedSecond := content.PutFor("option/d-1/o-1", second, "yes")
+	if got := content.Text(storedSecond); got != "yes" {
+		t.Fatalf("the row stored after the deletion was not stored: %q", got)
+	}
+	content.done(second, false)
+
+	if got := content.Text(storedSecond); got != "" {
+		t.Fatalf("the last holder's done left the row stored after the deletion behind: %q", got)
+	}
+	if got := content.Name(first); got != "" {
+		t.Fatalf("the erased id still resolves to a name: %q", got)
+	}
+}
