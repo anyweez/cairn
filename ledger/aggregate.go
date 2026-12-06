@@ -271,9 +271,9 @@ type result[R any] struct {
 	err error
 }
 
-// errUnchecked answers a message that could not be decided without reading
-// the stream first: one whose metadata is unusable may still be a retry,
-// which is answered from its first entry.
+// errUnchecked answers a request the cached path could not queue without
+// reading the stream first: the message is sent through the uncached path,
+// where its idempotency key is looked up before it is decided.
 var errUnchecked = errors.New("cairn: the message needs its idempotency key looked up")
 
 // answeredFromFirstEntry reports whether the request's own metadata leaves it
