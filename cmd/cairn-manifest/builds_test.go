@@ -1113,3 +1113,128 @@ func mustRepoRoot(t *testing.T) string {
 	}
 	return root
 }
+
+// A constrained file's helper need not be declared in the module being read.
+// A dependency's function whose result is a spec.Rule or an fsm.Table declares
+// the same thing as a local one, and a table is the column a rule-only fixture
+// would leave untested: both must be refused, naming the file and constraint.
+func TestAHelperFromAnotherModuleInAConstrainedFileIsRefused(t *testing.T) {
+	root := mustRepoRoot(t)
+	helper := writeModule(t, `module example.com/importedhelper
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+root+`
+`, map[string]string{
+		"helper/helper.go": `package helper
+
+import (
+	"github.com/anyweez/cairn/blocks/fsm"
+	"github.com/anyweez/cairn/spec"
+)
+
+type State string
+
+const (
+	Start State = "start"
+	End   State = "end"
+)
+
+type TableAlias = fsm.Table[State, string]
+
+func MakeRule() spec.Rule {
+	return spec.Rule{ID: "H1", Kind: spec.Never, Status: spec.Established, Statement: "A dependency declares this."}
+}
+
+func MakeTable() TableAlias {
+	return fsm.New(fsm.Edge[State, string]{From: Start, On: "go", To: End})
+}
+`,
+	})
+	dir := writeModule(t, `module example.com/importedapp
+
+go 1.26.0
+
+require (
+	example.com/importedhelper v0.0.0
+	github.com/anyweez/cairn v0.0.0
+)
+
+replace example.com/importedhelper => `+helper+`
+
+replace github.com/anyweez/cairn => `+root+`
+`, map[string]string{
+		"base.go": `package importedapp
+`,
+		"spec_other.go": `//go:build !linux
+
+package importedapp
+
+import "example.com/importedhelper/helper"
+
+var OtherRule = helper.MakeRule()
+
+var OtherTable = helper.MakeTable()
+`,
+	})
+
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: a rule and a table built by a dependency's helpers in a constrained file were omitted instead of refused", goos)
+		}
+		for _, want := range []string{"spec_other.go", "//go:build !linux", "OtherRule", "OtherTable"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
+			}
+		}
+	}
+}
+
+// A generic helper whose result is its own type parameter is classified from
+// the argument the caller supplies. When the helper takes no such argument the
+// scan knows the result is a type parameter and nothing more, which is a value
+// the manifest cannot state: refusing it is the answer, not recording the
+// declaration as nothing and writing a manifest without it.
+func TestAnUnclassifiableGenericHelperInAConstrainedFileIsRefused(t *testing.T) {
+	dir := writeModule(t, `module example.com/genericunknown
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+mustRepoRoot(t)+`
+`, map[string]string{
+		"base.go": `package genericunknown
+
+func zero[T any]() T {
+	var v T
+	return v
+}
+`,
+		"spec_other.go": `//go:build !linux
+
+package genericunknown
+
+type Thing struct{ N int }
+
+var FromGeneric = zero[Thing]()
+`,
+	})
+
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Setenv("GOOS", goos)
+		_, err := Extract(dir, "./...")
+		if err == nil {
+			t.Fatalf("%s: a declaration built through a generic helper the scan cannot classify was omitted instead of refused", goos)
+		}
+		for _, want := range []string{"spec_other.go", "//go:build !linux", "FromGeneric"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: the refusal does not name %q: %v", goos, want, err)
+			}
+		}
+	}
+}

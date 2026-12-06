@@ -295,7 +295,12 @@ func (x *extractor) extract(pkgs []*packages.Package) {
 		if generatedTestMain(p) {
 			continue
 		}
-		if p.ForTest == "" && p.Dir != "" {
+		if p.ForTest == "" && p.Dir != "" && !externalTestPackage(p) {
+			// A directory's declarations belong to the package its ordinary
+			// files declare, not to the synthetic `package x_test` the loader
+			// builds from the same directory. Attributing the directory to the
+			// test package's path would make every key the constrained-file
+			// scan builds miss the ones the type checker recorded.
 			x.dirPkg[p.Dir] = p.PkgPath
 		}
 		for _, name := range p.IgnoredFiles {
@@ -334,6 +339,22 @@ func sourceFile(p *packages.Package, f *ast.File) string {
 		return orig
 	}
 	return name
+}
+
+// externalTestPackage reports whether p is the synthetic package go/packages
+// builds from a directory's `package x_test` files. Its import path ends in
+// _test and every source file it holds is a test file, which is what tells it
+// apart from a real package whose directory happens to end the same way.
+func externalTestPackage(p *packages.Package) bool {
+	if !strings.HasSuffix(p.PkgPath, "_test") || len(p.GoFiles) == 0 {
+		return false
+	}
+	for _, name := range p.GoFiles {
+		if !strings.HasSuffix(name, "_test.go") {
+			return false
+		}
+	}
+	return true
 }
 
 // generatedTestMain reports whether p is the main package the go command
@@ -378,7 +399,11 @@ type extractor struct {
 	// fields, a table's edges, or a stored shape's array length. A constrained
 	// file that declares one is refused with that use.
 	constUses map[constKey]map[string]bool
-	errs      []string
+	// pkgDirs caches the directory the go command resolves an imported package
+	// to, so a constrained file's helper or alias in another module is read
+	// once however many declarations name it.
+	pkgDirs map[string]string
+	errs    []string
 }
 
 func (x *extractor) errorf(fset *token.FileSet, pos token.Pos, format string, args ...any) {
