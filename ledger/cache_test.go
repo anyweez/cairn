@@ -191,8 +191,8 @@ func TestARetryThroughTheCacheGetsItsFirstAnswer(t *testing.T) {
 	checkStream(t, agg, "a", 2, 5)
 
 	// A retry that lost its metadata still gets its first answer, though its
-	// stream is cached and the store requires an actor.
-	strict := counterOn(ledger.New(agg.Store.Pool()))
+	// stream is cached and the store does not require an actor.
+	strict := counterOn(ledger.New(agg.Store.Pool(), ledger.RequireActor(false)))
 	as := ledger.ContextWithMeta(ctx, ledger.Meta{Actor: "u_ana"})
 	if _, err := strict.Handle(as, "b", add{1, 10}, ledger.IdempotencyKey("k3")); err != nil {
 		t.Fatal(err)

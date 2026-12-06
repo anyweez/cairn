@@ -277,22 +277,25 @@ type result[R any] struct {
 var errUnchecked = errors.New("cairn: the message needs its idempotency key looked up")
 
 // answeredFromFirstEntry reports whether the request's own metadata leaves it
-// eligible for the answer its idempotency key already holds. Only a missing
-// actor does: the retry lost the request's context, and the message was
-// attributed when it was recorded. Metadata that names a different actor is a
-// contradiction, and the request is refused rather than answered. Whether an
-// eligible request names the actor the entry was recorded under is a second
-// question, asked of the entry itself by mismatchedActor.
+// eligible for the answer its idempotency key already holds. Only metadata
+// that raised nothing does. An absent actor is eligible only on a store that
+// does not require one: there meta raises nothing, and the request is a retry
+// that lost its context. On a store that requires one, the same absence is
+// ErrNoActor, the identity check such a store exists to make, and a key must
+// not stand in for it. Metadata that names a different actor is
+// ErrActorMismatch. Whether an eligible request names the actor the entry was
+// recorded under is a second question, asked of the entry itself by
+// mismatchedActor.
 func answeredFromFirstEntry(metaErr error) bool {
-	return metaErr == nil || errors.Is(metaErr, ErrNoActor)
+	return metaErr == nil
 }
 
 // mismatchedActor returns ErrActorMismatch when the request names an actor and
 // the entry its idempotency key holds was recorded under a different one. An
 // entry's answer belongs to the actor that recorded it, so only a retry that
-// carries no actor (or the same one) may be answered from it. A request that
-// names no actor is treated as a retry that lost its context, and is answered
-// from the first entry.
+// carries no actor (or the same one) may be answered from it. A request with
+// no actor only reaches here on a store that does not require one, where it is
+// treated as a retry that lost its context and answered from the first entry.
 func mismatchedActor(meta Meta, e Entry) error {
 	if meta.Actor != "" && meta.Actor != e.Meta.Actor {
 		return fmt.Errorf("%w: the entry was recorded by %q, the request names %q", ErrActorMismatch, e.Meta.Actor, meta.Actor)
@@ -372,28 +375,20 @@ func (a *Aggregate[S, M, R, Ev, Ef]) runGroup(ctx context.Context, stream Stream
 	)
 	for i, r := range reqs {
 		switch {
-		// A request whose metadata names a different actor is refused even
-		// when its idempotency key matches: the entry it names is another
-		// actor's answer.
+		// A request the store's identity check refuses is refused even when
+		// its idempotency key matches: metadata that names a different actor,
+		// or (on a store that requires one) no actor at all. The entry the
+		// key names is not this request's answer.
 		case !answeredFromFirstEntry(r.metaErr):
 			results[i].err = r.metaErr
 			continue
-		// A retry that lost its metadata may still be answered from its first
-		// entry, so its key is looked up before it is decided. Without the
-		// cache that lookup has already happened, in dups.
-		case r.metaErr != nil && r.o.key != "" && cached != nil:
-			results[i].err = errUnchecked
-			continue
-		// A retry gets its first answer even when it lost the request's
-		// metadata: the message was attributed when it was recorded. A
-		// request that an identity guard refuses is refused here too, rather
-		// than answered: the entry's answer belongs to the actor and stream
-		// that recorded it.
+		// A retry that lost its context is answered from its first entry: it
+		// reached here with metadata the store accepts, and the message was
+		// attributed when it was recorded. Anything an identity guard refuses
+		// is refused by duplicateAnswer rather than answered: the entry's
+		// answer belongs to the actor and stream that recorded it.
 		case dups[i] != nil && dups[i].found:
 			results[i].h, results[i].err = a.duplicateAnswer(r.msg, r.meta, dups[i].entry, stream)
-			continue
-		case r.metaErr != nil:
-			results[i].err = r.metaErr
 			continue
 		}
 		// Each message's statements join the batch only once all of them are
@@ -655,9 +650,9 @@ func (a *Aggregate[S, M, R, Ev, Ef]) Apply(ctx context.Context, tx *Tx, at *Load
 	if err != nil {
 		return Handled[R]{}, err
 	}
-	// Resolve the metadata before the key is looked up, so a request that
-	// names an actor its metadata contradicts is refused rather than answered
-	// from that actor's entry.
+	// Resolve the metadata before the key is looked up, so a request the
+	// store's identity check refuses is refused rather than answered from the
+	// entry the key holds.
 	meta, metaErr := a.meta(ctx, msg, o)
 	// A retry gets its first answer even when it lost the request's metadata:
 	// the message was attributed when it was recorded.

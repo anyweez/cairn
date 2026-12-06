@@ -48,6 +48,45 @@ func TestAnAnonymousRequestIsNotAnsweredFromAnotherActorsKey(t *testing.T) {
 	}
 }
 
+// Apply carries the same predicate in its own duplicate branch: an anonymous
+// request replaying another actor's key inside a composed transaction is
+// refused for having no actor, not handed the stored answer.
+func TestAnAnonymousRequestIsNotAnsweredByApply(t *testing.T) {
+	t.Parallel()
+	agg := newCounter(t)
+	agg.Store = ledgertest.NewStore(t, ledger.RequireActor(true))
+
+	apply := func(ctx context.Context, m msg, opts ...ledger.Option) (ledger.Handled[int], error) {
+		var h ledger.Handled[int]
+		err := agg.Store.Transact(ctx, []ledger.Stream{agg.Stream("a")}, func(tx *ledger.Tx) error {
+			at, err := agg.LoadLocked(ctx, tx, "a")
+			if err != nil {
+				return err
+			}
+			h, err = agg.Apply(ctx, tx, &at, m, opts...)
+			return err
+		})
+		return h, err
+	}
+
+	// The control: the same request with no key is refused, so this is a store
+	// that requires an actor.
+	if _, err := apply(context.Background(), add{1, 10}); !errors.Is(err, ledger.ErrNoActor) {
+		t.Fatalf("the store did not refuse a request with no actor: %v", err)
+	}
+
+	ana := ledger.ContextWithMeta(context.Background(), ledger.Meta{Actor: "u_ana"})
+	if _, err := apply(ana, add{1, 10}, ledger.IdempotencyKey("k")); err != nil {
+		t.Fatalf("recording the first request: %v", err)
+	}
+
+	h, err := apply(context.Background(), add{1, 10}, ledger.IdempotencyKey("k"))
+	if !errors.Is(err, ledger.ErrNoActor) {
+		t.Fatalf("an anonymous Apply was answered from u_ana's entry: result %d, entry %s#%d recorded by %q, err %v; want ErrNoActor",
+			h.Result, h.Entry.Stream, h.Entry.Seq, h.Entry.Meta.Actor, err)
+	}
+}
+
 // The same hole, read through a refusal: the anonymous request is handed the
 // stored refusal, text included, instead of being refused for having no actor.
 func TestAnAnonymousRequestIsNotAnsweredWithAnotherActorsRefusal(t *testing.T) {
