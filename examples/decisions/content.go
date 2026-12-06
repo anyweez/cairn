@@ -57,11 +57,11 @@ type rowOwner struct {
 	recorded int64
 }
 
-// after reports whether o replaced p: the ledger recorded o after it recorded
-// p, so p is not the row a decision's state names. A row whose request recorded
-// nothing — one written straight through PutFor, or one whose entry could not
-// be learned — is ordered by when it was stored, which is all that is known of
-// it.
+// after reports whether o replaced p, for a p that carries the entry which
+// recorded it. Two rows the ledger recorded are ordered by their entries, which
+// is the order a decision's state names them in. A row with no entry is ordered
+// by when it was stored, which is all that is known of it; see Content.release
+// for the row that carries no entry itself.
 func (o rowOwner) after(p rowOwner) bool {
 	if o.recorded > 0 && p.recorded > 0 {
 		return o.recorded > p.recorded
@@ -155,7 +155,9 @@ func (c *Content) IndexedText(title, rationale Ref) string {
 // in its slot — releases the rows that slot replaced: the old question an edit
 // replaced, the earlier body a member overwrote. Deleting an older row releases
 // only that row: a later row was not replaced by it, and may be another member's
-// text that the current state still names.
+// text that the current state still names. A row the ledger has not stamped yet
+// may be the row the state names, so deleting it releases the slot's recorded
+// rows too; see release.
 func (c *Content) Delete(refs ...Ref) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -186,9 +188,16 @@ func (c *Content) recorded(entry int64, refs ...Ref) {
 }
 
 // release deletes ref and, when ref is the row a decision's state names, the
-// older rows that slot replaced. A row recorded after ref replaces it rather
-// than being replaced by it, so it is left for whoever the state names to
-// erase. c.mu must be held.
+// rows of its slot that ref replaced. A row recorded after ref replaces it
+// rather than being replaced by it, so it is left for whoever the state names
+// to erase. c.mu must be held.
+//
+// A row with no entry cannot be ordered against one that carries an entry, and
+// when ref itself has no entry it may be the row the state names: the entry that
+// recorded ref may be the last one the ledger recorded for the slot, so every
+// recorded row of the slot is a version ref replaced and goes with it. Only rows
+// that also carry no entry and were stored after ref are left, because they may
+// be a later version whose request is still recording (see rowOwner.after).
 func (c *Content) release(ref Ref) {
 	if ref == "" {
 		return
@@ -199,18 +208,31 @@ func (c *Content) release(ref Ref) {
 	if !ok || owner.slot == "" {
 		return
 	}
-	for _, o := range c.owner {
-		if o.slot == owner.slot && o.after(owner) {
-			// ref was replaced, so it is not the row a state can name; the
-			// rows it superseded are still this later row's to release.
-			return
+	if owner.recorded > 0 {
+		for _, o := range c.owner {
+			if o.slot == owner.slot && o.after(owner) {
+				// ref was replaced, so it is not the row a state can name; the
+				// rows it superseded are still this later row's to release.
+				return
+			}
 		}
+		for other, o := range c.owner {
+			if o.slot == owner.slot {
+				delete(c.text, other)
+				delete(c.owner, other)
+			}
+		}
+		return
 	}
 	for other, o := range c.owner {
-		if o.slot == owner.slot {
-			delete(c.text, other)
-			delete(c.owner, other)
+		if o.slot != owner.slot {
+			continue
 		}
+		if o.recorded == 0 && o.seq > owner.seq {
+			continue
+		}
+		delete(c.text, other)
+		delete(c.owner, other)
 	}
 }
 
