@@ -790,7 +790,7 @@ func (a *Aggregate[S, M, R, Ev, Ef]) queueEntry(b *Batch, l *locks, at Loaded[S]
 		// A refusal is not carried by a codec, so its text is checked here,
 		// the way Encode checks a message's. A code that is not valid UTF-8
 		// would no longer be what Verify compares and errors.Is matches, and a
-		// NUL cannot be represented in jsonb at all; either answers the
+		// NUL is refused as text the ledger will not keep; either answers the
 		// decider's refusal without an entry, rather than recording text that
 		// no longer says what it said. The refusal's message may be invalid
 		// UTF-8: it is stored as the U+FFFD json.Marshal substitutes, and the
@@ -973,8 +973,19 @@ func (a *Aggregate[S, M, R, Ev, Ef]) queueSnapshot(b *Batch, at *Loaded[S]) erro
 	// MarshalJSON wrote would leave the stream unloadable for good.
 	// CheckStorable and json.Marshal only prove a state is storable, not that
 	// its own type can read it back, so decode it here before it is queued.
-	if _, err := decodeSnapshotState[S](data); err != nil {
+	back, err := decodeSnapshotState[S](data)
+	if err != nil {
 		return fmt.Errorf("cairn: the snapshot state of %s cannot be read back: %w", at.Stream, err)
+	}
+	// A state can decode without being the state that was stored: encoding/json
+	// writes no field with an unexported name or a json:"-" tag, so the
+	// snapshot would hold a state missing it. The decoded value is compared
+	// with the one being stored by the ledger's own stored-equality, which also
+	// keeps a time.Time whose instant survives, and a state the snapshot
+	// cannot return unchanged is refused before anything is recorded.
+	if path := codec.DifferencePath(at.State, back); path != "" {
+		return fmt.Errorf("cairn: the snapshot state of %s cannot be stored: %w", at.Stream,
+			&codec.NotStorableError{Path: path, Why: "the snapshot's JSON encoding does not read it back as the same value"})
 	}
 	b.own(sqlStep("saving snapshot of "+at.Stream.String()), `
 INSERT INTO cairn.state_snapshots (stream, seq, version, state) VALUES ($1, $2, $3, $4)

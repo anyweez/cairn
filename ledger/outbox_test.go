@@ -2,13 +2,18 @@ package ledger_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/anyweez/cairn"
+	"github.com/anyweez/cairn/codec"
 	"github.com/anyweez/cairn/ledger"
+	"github.com/anyweez/cairn/ledger/ledgertest"
 )
 
 // An effect's row is removed once its delivery is recorded: the row exists to
@@ -195,4 +200,81 @@ func TestRunReportsAndSurvivesErrors(t *testing.T) {
 			t.Fatal("Run returned nil while every claim failed")
 		}
 	})
+}
+
+// qaOutboxEffect carries the three values a jsonb column does not keep: an
+// opaque JSON payload, a number's own text, and a negative zero.
+type qaOutboxEffect struct {
+	Raw json.RawMessage `json:"raw"`
+	Num json.Number     `json:"num"`
+	Neg float64         `json:"neg"`
+}
+
+type qaOutboxMsg struct{}
+
+var qaOutboxEffectValue = qaOutboxEffect{
+	Raw: json.RawMessage(`{"b":2,"a":1}`),
+	Num: json.Number("1e2"),
+	Neg: math.Copysign(0, -1),
+}
+
+var qaOutboxDecider = cairn.Decider[struct{}, qaOutboxMsg, struct{}, struct{}, qaOutboxEffect]{
+	Initial: func() struct{} { return struct{}{} },
+	Decide: func(struct{}, qaOutboxMsg) cairn.Decision[struct{}, struct{}, qaOutboxEffect] {
+		return cairn.Accept[struct{}, struct{}, qaOutboxEffect](struct{}{}, nil, qaOutboxEffectValue)
+	},
+	Evolve: func(s struct{}, _ struct{}) struct{} { return s },
+}
+
+// An effect is queued in cairn.outbox.effect and handed to its handler from
+// there. The column stored it as jsonb, which parses the value and writes it
+// back with object keys reordered and numbers normalised, so an effect carrying
+// opaque JSON, its own number text or a negative zero reached its handler as a
+// different value from the one the decider produced, even though the entry's
+// effects column kept the bytes.
+func TestAnEffectReachesItsHandlerWithTheBytesItWasQueuedAs(t *testing.T) {
+	t.Parallel()
+	msgs := codec.New[qaOutboxMsg]()
+	codec.Register[qaOutboxMsg](msgs, "qa.outbox.message", 1)
+	results := codec.New[struct{}]()
+	codec.Register[struct{}](results, "qa.outbox.result", 1)
+	events := codec.New[struct{}]()
+	codec.Register[struct{}](events, "qa.outbox.event", 1)
+	effects := codec.New[qaOutboxEffect]()
+	codec.Register[qaOutboxEffect](effects, "qa.outbox.effect", 1)
+	agg := &ledger.Aggregate[struct{}, qaOutboxMsg, struct{}, struct{}, qaOutboxEffect]{
+		Store: ledgertest.NewStore(t), Kind: "qa-outbox", Decider: qaOutboxDecider,
+		Codecs: &codec.Set[qaOutboxMsg, struct{}, struct{}, qaOutboxEffect]{
+			Messages: msgs, Results: results, Events: events, Effects: effects,
+		},
+	}
+	if _, err := agg.Handle(ctx, "a", qaOutboxMsg{}); err != nil {
+		t.Fatal(err)
+	}
+
+	var delivered []qaOutboxEffect
+	d := &ledger.Dispatcher[qaOutboxEffect]{
+		Store: agg.Store, Kind: "qa-outbox", Effects: agg.Codecs.Effects,
+		Handle: func(_ context.Context, d ledger.Delivery[qaOutboxEffect]) error {
+			delivered = append(delivered, d.Effect)
+			return nil
+		},
+	}
+	n, err := d.DrainOnce(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || len(delivered) != 1 {
+		t.Fatalf("the outbox delivered %d effects and the handler saw %d; want 1 of each", n, len(delivered))
+	}
+	got := delivered[0]
+	if string(got.Raw) != string(qaOutboxEffectValue.Raw) {
+		t.Errorf("the handler's opaque JSON is %s, but the effect was queued with %s", got.Raw, qaOutboxEffectValue.Raw)
+	}
+	if got.Num.String() != qaOutboxEffectValue.Num.String() {
+		t.Errorf("the handler's number is %s, but the effect was queued with %s", got.Num, qaOutboxEffectValue.Num)
+	}
+	if math.Signbit(got.Neg) != math.Signbit(qaOutboxEffectValue.Neg) {
+		t.Errorf("the handler's float is %v, but the effect was queued with %v", got.Neg, qaOutboxEffectValue.Neg)
+	}
 }

@@ -37,6 +37,44 @@ func EqualRoundTripped(a, b any) bool {
 	return equalRoundTripValue(reflect.ValueOf(a), reflect.ValueOf(b), map[visit]bool{})
 }
 
+// DifferencePath reports where a and b differ by EqualRoundTripped's notion,
+// as a path in the same form CheckStorable uses for a value it cannot keep,
+// such as "value.Note". It returns the empty string when the two are equal, so
+// a caller that has to name the field a round trip changed can use it instead
+// of only saying that something changed.
+func DifferencePath(a, b any) string {
+	if reflect.DeepEqual(a, b) {
+		return ""
+	}
+	av, bv := reflect.ValueOf(a), reflect.ValueOf(b)
+	if equalRoundTripValue(av, bv, map[visit]bool{}) {
+		return ""
+	}
+	return fieldDifference(av, bv, "value")
+}
+
+// fieldDifference names the first field EqualRoundTripped tells apart, walking
+// into nested structs. A difference inside a slice, map or pointer is named by
+// the field that holds it, because a field path is what the caller can act on.
+func fieldDifference(a, b reflect.Value, path string) string {
+	if !a.IsValid() || !b.IsValid() || a.Type() != b.Type() {
+		return path
+	}
+	a, b = readable(a), readable(b)
+	if a.Kind() != reflect.Struct {
+		return path
+	}
+	a, b = addressable(a), addressable(b)
+	for i := 0; i < a.NumField(); i++ {
+		field := path + "." + a.Type().Field(i).Name
+		if equalRoundTripValue(a.Field(i), b.Field(i), map[visit]bool{}) {
+			continue
+		}
+		return fieldDifference(a.Field(i), b.Field(i), field)
+	}
+	return path
+}
+
 // equalRoundTripValue walks a pair of the same type, handing each kind to its
 // own comparison. seen holds the pointers, maps and slices on the path, so a
 // value that contains itself terminates the way DeepEqual's walk does.
