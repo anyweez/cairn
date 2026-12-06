@@ -145,6 +145,57 @@ type innerMarshalJSONHolder struct {
 
 func (innerMarshalJSONHolder) area() int { return 0 }
 
+// A marshaler decides its own names, and json.Unmarshal and jsonb both keep
+// one member where an object named two: a repeated name silently drops a value
+// the caller's marshaller wrote. The walk finds the repetition at any depth,
+// including one spelled with an escape.
+func TestEncodeRefusesARepeatedMemberNameInMarshalledJSON(t *testing.T) {
+	c := codec.New[shape]()
+	codec.Register[verbatimJSONHolder](c, "verbatimJSONHolder", 1)
+
+	for name, sent := range map[string]verbatimJSON{
+		"a repeated member":                      `{"a":1,"a":2}`,
+		"a repeated nested member":               `{"a":{"b":1,"b":2}}`,
+		"a repeated name written with an escape": `{"a":1,"\u0061":2}`,
+		"a repeated name in an array element":    `[{"a":1,"a":2}]`,
+		"a repeated name in the second object":   `[{"a":1},{"b":1,"b":2}]`,
+		"a repeated name after a huge number":    `{"n":1e400,"a":1,"a":2}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := c.Encode(verbatimJSONHolder{V: sent})
+			var notStorable *codec.NotStorableError
+			if !errors.As(err, &notStorable) {
+				t.Fatalf("Encode accepted %s, which keeps one member where the bytes named two", sent)
+			}
+			if notStorable.Path != "value.V" {
+				t.Fatalf("path %q, want %q", notStorable.Path, "value.V")
+			}
+		})
+	}
+}
+
+// Distinct names are accepted, including a name repeated in sibling objects
+// and one nested inside another of the same name.
+func TestEncodeAcceptsMarshalledJSONWithDistinctMemberNames(t *testing.T) {
+	c := codec.New[shape]()
+	codec.Register[verbatimJSONHolder](c, "verbatimJSONHolder", 1)
+
+	for name, sent := range map[string]verbatimJSON{
+		"two members":                      `{"a":1,"b":2}`,
+		"a nested member":                  `{"a":{"b":1,"c":2}}`,
+		"the same name in sibling objects": `[{"a":1},{"a":2}]`,
+		"a name nested inside itself":      `{"a":{"a":1}}`,
+		"an empty object":                  `{}`,
+		"a string":                         `"a"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := c.Encode(verbatimJSONHolder{V: sent}); err != nil {
+				t.Fatalf("a storable marshalled value was refused: %v", err)
+			}
+		})
+	}
+}
+
 func TestEncodeRefusesInvalidUTF8LaunderedByAnInnerMarshal(t *testing.T) {
 	sent := innerMarshalJSONHolder{V: innerMarshalJSON{Name: "a\xffb"}}
 	if err := codec.CheckStorable(sent); err == nil {
