@@ -345,7 +345,7 @@ type pkgDecls struct {
 	consts  map[string][]decl // a name declared once per build has one per file
 	vars    map[string]decl
 	types   map[string]decl
-	funcs   map[string]decl
+	funcs   map[string][]decl
 	methods map[string]map[string]decl // receiver type name -> method name
 }
 
@@ -410,7 +410,7 @@ func (i *declIndex) pkg(key string) *pkgDecls {
 	if pkg == nil {
 		pkg = &pkgDecls{
 			consts: map[string][]decl{}, vars: map[string]decl{},
-			types: map[string]decl{}, funcs: map[string]decl{},
+			types: map[string]decl{}, funcs: map[string][]decl{},
 			methods: map[string]map[string]decl{},
 		}
 		i.pkgs[key] = pkg
@@ -461,7 +461,7 @@ func (i *declIndex) declare(pkg *pkgDecls, key string, f *ast.File, local map[st
 				typeParams: funcTypeParams(d.Type), paramTypes: funcParamTypes(d.Type),
 			}
 			if d.Recv == nil {
-				pkg.funcs[d.Name.Name] = result
+				pkg.funcs[d.Name.Name] = append(pkg.funcs[d.Name.Name], result)
 				continue
 			}
 			for _, field := range d.Recv.List {
@@ -766,6 +766,21 @@ func (i *declIndex) varKind(pkgKey string, local map[string]string, e ast.Expr) 
 	return i.specKind(d.pkg, d.local, d.typ)
 }
 
+// specDeclaration picks the declaration of a function name that some build
+// reads as a rule or a table. A helper declared once per platform can return a
+// rule in one build and something else in another; a constrained file that
+// calls it declares the rule in that build, so the reading that names a spec is
+// the one the manifest cannot state. When no declaration is a spec, the first
+// is as good as another for answering "not a rule or a table".
+func (i *declIndex) specDeclaration(decls []decl) decl {
+	for _, d := range decls {
+		if i.specKind(d.pkg, d.local, d.typ) != "" {
+			return d
+		}
+	}
+	return decls[0]
+}
+
 // funcResult returns the declaration of the function or method a call names.
 // A method is followed through its receiver's type, so a rule a helper method
 // builds is classified like one a package-level function builds.
@@ -773,8 +788,8 @@ func (i *declIndex) funcResult(pkgKey string, local map[string]string, fun ast.E
 	fun = unwrapInstantiation(fun)
 	if key, name, ok := i.resolveName(pkgKey, local, fun); ok {
 		if pkg := i.pkgs[key]; pkg != nil {
-			if d, ok := pkg.funcs[name]; ok {
-				return d, true
+			if decls := pkg.funcs[name]; len(decls) > 0 {
+				return i.specDeclaration(decls), true
 			}
 		}
 	}

@@ -1105,6 +1105,74 @@ const otherText = "opening elsewhere"
 	}
 }
 
+// A dependency's helper can itself be declared once per platform. The scan
+// reads every ordinary file of the dependency, so the declaration that names a
+// rule must win over the one that does not: a constrained file calling the
+// helper declares a rule in the build that selects it, and dropping that
+// reading would write a manifest without the rule.
+func TestAnImportedHelperDeclaredPerPlatformIsRefused(t *testing.T) {
+	root := mustRepoRoot(t)
+	helper := writeModule(t, `module example.com/platformhelper
+
+go 1.26.0
+
+require github.com/anyweez/cairn v0.0.0
+
+replace github.com/anyweez/cairn => `+root+`
+`, map[string]string{
+		"helper/helper_linux.go": `//go:build linux
+
+package helper
+
+import "github.com/anyweez/cairn/spec"
+
+func Make() spec.Rule {
+	return spec.Rule{ID: "P1", Kind: spec.Never, Status: spec.Established, Statement: "Only Linux's helper declares a rule."}
+}
+`,
+		"helper/helper_other.go": `//go:build !linux
+
+package helper
+
+func Make() string { return "not a rule" }
+`,
+	})
+	dir := writeModule(t, `module example.com/platformapp
+
+go 1.26.0
+
+require (
+	example.com/platformhelper v0.0.0
+	github.com/anyweez/cairn v0.0.0
+)
+
+replace example.com/platformhelper => `+helper+`
+
+replace github.com/anyweez/cairn => `+root+`
+`, map[string]string{
+		"base.go": `package platformapp
+`,
+		"spec_linux.go": `//go:build linux
+
+package platformapp
+
+import "example.com/platformhelper/helper"
+
+var FromPlatformHelper = helper.Make()
+`,
+	})
+
+	_, err := Extract(dir, "./...")
+	if err == nil {
+		t.Fatal("a rule built through a helper that declares one on this platform was omitted instead of refused")
+	}
+	for _, want := range []string{"spec_linux.go", "//go:build linux", "FromPlatformHelper"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not name %q: %v", want, err)
+		}
+	}
+}
+
 func mustRepoRoot(t *testing.T) string {
 	t.Helper()
 	root, err := filepath.Abs("../..")
