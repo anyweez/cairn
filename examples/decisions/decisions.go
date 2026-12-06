@@ -319,6 +319,10 @@ const (
 	NoPosition    = "no_position"
 )
 
+// noSuchDecision is the message every not_found refusal carries, on a read or
+// a write, so the same fact is answered with the same words.
+const noSuchDecision = "no such decision"
+
 func refuse(code, format string, args ...any) decision {
 	return cairn.Refuse[Result, Event, Effect](code, format, args...)
 }
@@ -362,7 +366,7 @@ func decide(s State, m Msg) decision {
 		return refuse(Invalid, "%v", err)
 	}
 	if _, ok := m.(Create); !ok && s.Status == Uncreated {
-		return refuse(NotFound, "no such decision")
+		return refuse(NotFound, noSuchDecision)
 	}
 	// The shell stamps the entry's actor and time; it does not fill in the
 	// message the caller sent. A message that names no sender — empty, or only
@@ -506,7 +510,7 @@ func decide(s State, m Msg) decision {
 		case m.With == s.ID:
 			return refuse(Invalid, "a decision cannot supersede itself")
 		case m.WithStatus == Uncreated:
-			return refuse(NotFound, "no such decision")
+			return refuse(NotFound, noSuchDecision)
 		case m.WithStatus != Decided:
 			return refuse(NotAllowed, "only a decided decision can supersede another one")
 		case m.WithSupersededBy == s.ID:
