@@ -165,7 +165,10 @@ func (e *NotStorableError) Error() string {
 // over one, a struct embedding one — is held to the instant-survival round
 // trip whenever its encoding is time's own RFC 3339, whichever of the two
 // marshallers writes it; a type that encodes its time some other way has an
-// encoding of its own, and only its text is checked.
+// encoding of its own, and only its text is checked. A type defined over
+// time.Time that declares no marshaller of its own is refused instead: it
+// inherits none of time.Time's methods, so json.Marshal writes it as an empty
+// object and decoding that gives the zero time.
 func CheckStorable(v any) error {
 	return checkStorable(reflect.ValueOf(v), "value", map[visit]bool{})
 }
@@ -240,6 +243,20 @@ func checkStorable(v reflect.Value, path string, seen map[visit]bool) error {
 			}
 			_, err := renderStorableTextValue(v, path)
 			return err
+		}
+		// A value that carries a time but declares no marshaller of its own —
+		// the ordinary `type CreatedAt time.Time` — is a struct to
+		// encoding/json, and its only fields are time.Time's unexported ones.
+		// json.Marshal writes it as `{}` and decoding that gives the zero time,
+		// so the instant is lost with no error. The time rule below is reached
+		// only through a marshaller, which the value does not have, so the
+		// value is refused here rather than walked as an ordinary struct.
+		if _, ok := carriedTime(v); ok {
+			// Name the type json is writing, not the interface it was reached
+			// through: a time in an `any` field would otherwise be refused as
+			// "a any".
+			return &NotStorableError{Path: path, Why: fmt.Sprintf(
+				"it is a %s, which carries a time but has no MarshalJSON or MarshalText of its own, so encoding/json writes it as {} and it would be read back as the zero time", reflect.TypeOf(v.Interface()))}
 		}
 	}
 	switch v.Kind() {
