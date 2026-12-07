@@ -55,6 +55,10 @@ type rowOwner struct {
 	member   Member
 	seq      uint64
 	recorded int64
+	// replacedBy is the entry of a row that was erased while this row carried
+	// no entry. A later stamp below it proves this row was a version that
+	// erased row replaced; see Content.recorded. It is zero otherwise.
+	replacedBy int64
 }
 
 // after reports whether o's entry was recorded after p's, which is the order a
@@ -174,12 +178,22 @@ func (c *Content) Delete(refs ...Ref) {
 // this with the entry the ledger recorded, including one it had to ask for
 // again after a lost COMMIT response; a row no entry names keeps the order it
 // was stored in.
+//
+// A row that was left unstamped when the erasure destroyed its slot may stamp
+// now. A stamp below the entry that erased the slot proves the row was one of
+// the versions that erasure replaced, so the row is deleted rather than kept;
+// a stamp at or above it is the slot's next version and is kept.
 func (c *Content) recorded(entry int64, refs ...Ref) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, ref := range refs {
 		owner, ok := c.owner[ref]
 		if !ok {
+			continue
+		}
+		if entry > 0 && entry < owner.replacedBy {
+			delete(c.text, ref)
+			delete(c.owner, ref)
 			continue
 		}
 		owner.recorded = entry
@@ -199,6 +213,10 @@ func (c *Content) recorded(entry int64, refs ...Ref) {
 // the last one the ledger recorded for the slot — so every recorded row of the
 // slot is a version ref replaced and goes with it, and only a row that also
 // carries no entry and was stored after ref is left.
+//
+// A row left because it carries no entry is marked with the entry that erased
+// the slot. If its own request later stamps it below that entry, the stamp
+// proves it was a version the erasure replaced, and recorded deletes it then.
 func (c *Content) release(ref Ref) {
 	if ref == "" {
 		return
@@ -217,6 +235,7 @@ func (c *Content) release(ref Ref) {
 				return
 			}
 		}
+		c.markReplaced(owner.slot, owner.recorded)
 		for other, o := range c.owner {
 			if o.slot == owner.slot && o.recorded > 0 {
 				delete(c.text, other)
@@ -225,6 +244,7 @@ func (c *Content) release(ref Ref) {
 		}
 		return
 	}
+	var highest int64
 	for other, o := range c.owner {
 		if o.slot != owner.slot {
 			continue
@@ -232,8 +252,28 @@ func (c *Content) release(ref Ref) {
 		if o.recorded == 0 && o.seq > owner.seq {
 			continue
 		}
+		if o.recorded > highest {
+			highest = o.recorded
+		}
 		delete(c.text, other)
 		delete(c.owner, other)
+	}
+	c.markReplaced(owner.slot, highest)
+}
+
+// markReplaced records on every row of slot that still carries no entry that a
+// row recorded at entry was erased. Its own stamp can then prove it was one of
+// the versions the erasure replaced; see Content.recorded. c.mu must be held.
+func (c *Content) markReplaced(slot string, entry int64) {
+	if entry == 0 {
+		return
+	}
+	for ref, owner := range c.owner {
+		if owner.slot != slot || owner.recorded > 0 || owner.replacedBy >= entry {
+			continue
+		}
+		owner.replacedBy = entry
+		c.owner[ref] = owner
 	}
 }
 

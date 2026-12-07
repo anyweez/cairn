@@ -248,6 +248,139 @@ func TestDeletingAnUnstampedRowReleasesTheRecordedVersionsOfTheSlot(t *testing.T
 	}
 }
 
+// A row left behind because it carried no entry is not ordered when the slot's
+// current row is erased, so it is left for its own request to stamp or discard.
+// When that request stamps it with an entry below the erased row's, the stamp
+// proves the row was a version the erasure replaced, and it goes then. A stamp
+// above the erased entry is the slot's next version and stays.
+func TestAStampAfterErasureReleasesTheRowItProvesReplaced(t *testing.T) {
+	content := NewContent()
+	ana := content.Member("ana")
+
+	replaced := content.PutFor("position/d-1", ana, "the body recorded first")
+	current := content.PutFor("position/d-1", ana, "the body the state names")
+	pending := content.PutFor("position/d-1", ana, "the body still being recorded")
+	content.recorded(2, replaced)
+	content.recorded(5, current)
+
+	content.Delete(current)
+	if got := content.Text(pending); got != "the body still being recorded" {
+		t.Fatalf("erasing the current row removed the row waiting to be stamped: %q", got)
+	}
+
+	content.recorded(4, pending)
+	if got := content.Text(pending); got != "" {
+		t.Fatalf("a row stamped below the erased entry survived: %q", got)
+	}
+
+	// The control: a row whose request stamps above the erased entry is the
+	// slot's next version, not one the erasure replaced.
+	old := content.PutFor("position/d-2", ana, "the old body")
+	current = content.PutFor("position/d-2", ana, "the current body")
+	next := content.PutFor("position/d-2", ana, "the next body")
+	content.recorded(7, old)
+	content.recorded(9, current)
+	content.Delete(current)
+	content.recorded(10, next)
+	if got := content.Text(next); got != "the next body" {
+		t.Fatalf("a row stamped after the erased entry was removed: %q", got)
+	}
+}
+
+// A request whose COMMIT response was lost may still be waiting for the shell's
+// second answer when the erasure reaches the slot. Its row carries no entry, so
+// the erasure leaves it for that request; when the answer stamps an entry below
+// the erased row's, the row was a version the erasure replaced and goes too.
+func TestErasingARecordedRowReleasesALostCommitRowBelowIt(t *testing.T) {
+	ctx := context.Background()
+	verify := ledgertest.NewStore(t, ledger.RequireActor(false))
+	svc := NewService(verify)
+
+	id, err := svc.Create(ctx, "ana", "Ship the beta?", "yes")
+	must(t, err)
+	state, err := svc.Get(ctx, id)
+	must(t, err)
+	option := state.Options[0].ID
+	ana := svc.Content.Member("ana")
+
+	// The ordinary request stores first but is held before it records, so the
+	// lost-commit request can record the earlier entry while its own settle is
+	// still waiting for the second answer.
+	lossy := commitLostRegister(t, verify)
+	lossy.Content = svc.Content
+	currentEntered, currentRelease := make(chan struct{}), make(chan struct{})
+	baseCurrent := svc.Register.Actor
+	var currentHeld bool
+	svc.Register.Actor = func(m Msg) string {
+		if _, ok := m.(SavePosition); ok && !currentHeld {
+			currentHeld = true
+			close(currentEntered)
+			<-currentRelease
+		}
+		return baseCurrent(m)
+	}
+	settleEntered, settleRelease := make(chan struct{}), make(chan struct{})
+	baseLossy := lossy.Register.Actor
+	var lossyCalls int
+	lossy.Register.Actor = func(m Msg) string {
+		if _, ok := m.(SavePosition); ok {
+			lossyCalls++
+			if lossyCalls == 2 {
+				close(settleEntered)
+				<-settleRelease
+			}
+		}
+		return baseLossy(m)
+	}
+
+	doneCurrent := make(chan error, 1)
+	go func() { doneCurrent <- svc.SavePosition(ctx, id, "ana", option, "the later body") }()
+	<-currentEntered
+	doneLost := make(chan error, 1)
+	go func() { doneLost <- lossy.SavePosition(ctx, id, "ana", option, "the lost body") }()
+	<-settleEntered
+
+	// The lost request's entry is recorded; the state names it until the
+	// ordinary request records its own, later entry.
+	state, err = svc.Get(ctx, id)
+	must(t, err)
+	if got := svc.Content.Text(state.Positions[ana].Body); got != "the lost body" {
+		t.Fatalf("premise: the state names %q, want the lost-commit body", got)
+	}
+
+	close(currentRelease)
+	must(t, <-doneCurrent)
+	state, err = svc.Get(ctx, id)
+	must(t, err)
+	current := state.Positions[ana].Body
+	if got := svc.Content.Text(current); got != "the later body" {
+		t.Fatalf("premise: the state names %q, want the later body", got)
+	}
+
+	// Erase the current row while the earlier request is still unstamped: its
+	// row is left, because it may be the slot's next version, and marked with
+	// the entry the erasure destroyed.
+	svc.Content.Delete(current)
+
+	// The second answer now stamps the lost row with an entry below the erased
+	// one, so it was a version the erasure replaced.
+	close(settleRelease)
+	if err := <-doneLost; !uncertain(err) {
+		t.Fatalf("the lost request returned %v, want an error saying its outcome is unknown", err)
+	}
+
+	slot := positionSlot(id, ana)
+	svc.Content.mu.Lock()
+	defer svc.Content.mu.Unlock()
+	for ref, owner := range svc.Content.owner {
+		if owner.slot == slot {
+			t.Errorf("after erasing the current row, the register's table still holds %q under the ref %q "+
+				"the ledger's history names: the lost row stamped an entry below the erased one and was left "+
+				"behind", svc.Content.text[ref], ref)
+		}
+	}
+}
+
 // A deletion request destroys the mapping while a request already holds the id
 // (resolve), and that request may store more text under it before it finishes.
 // Forget keeps the hold, marked erased, so the rows that request stored are
