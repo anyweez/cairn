@@ -79,7 +79,11 @@ func (t Table[St, On]) Mermaid() string {
 	used := map[string]bool{}
 
 	// Reserve the names Mermaid can read as ids before allocating aliases, so
-	// an alias never collides with a state that already uses that name.
+	// an alias never collides with a state that already uses that name. A
+	// label another state has already claimed is not available as an id: Mermaid
+	// has one node per id, so sharing it would merge two distinct states into
+	// one and draw an edge between them as a self-loop. Such a state falls
+	// through to the alias pass and keeps its text as the label.
 	for _, e := range t.edges {
 		for _, s := range []St{e.From, e.To} {
 			if s == zero {
@@ -88,7 +92,7 @@ func (t Table[St, On]) Mermaid() string {
 			if _, ok := states[s]; ok {
 				continue
 			}
-			if label := fmt.Sprint(s); isMermaidID(label) {
+			if label := fmt.Sprint(s); isMermaidID(label) && !used[label] {
 				states[s] = state{id: label, label: label}
 				used[label] = true
 				order = append(order, s)
