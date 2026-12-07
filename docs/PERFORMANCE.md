@@ -86,9 +86,9 @@ transaction at a time:
   again, so one bad message costs a few transactions rather than one per
   message in the group. Only failures that recorded nothing are retried: one
   the database reported, or one raised while the batch was being built, before
-  it was sent — a statement pgx could not build, a view whose `Write` failed,
-  or a snapshot the ledger refused to store. When it is unknown whether a
-  commit happened, the callers get the error;
+  it was sent — a statement pgx could not build, a stream view's `Write`
+  returning an error, or a snapshot the ledger refused to store. When it is
+  unknown whether a commit happened, the callers get the error;
   when a batch's transaction is known to have committed, the error wraps
   `ErrRecorded`.
 - **A stream other processes write too is read before each decision.** Every

@@ -386,9 +386,10 @@ func deliver[M, R any](r *request[M, R], res result[R]) {
 // nothing, so its messages can be decided again: the database refused a
 // statement, which aborts every statement after it including the commit, or
 // the batch failed before it was sent — pgx could not build one of its
-// statements, a view failed, or the ledger refused a snapshot's state. Any
-// other failure, such as a connection lost while committing, leaves it unknown
-// whether the commit happened, and is returned to the callers instead.
+// statements, a stream view's Write failed, or the ledger refused a snapshot's
+// state. Any other failure, such as a connection lost while committing, leaves
+// it unknown whether the commit happened, and is returned to the callers
+// instead.
 func retryable(err error) bool {
 	// A recorded message is never retried: the transaction committed, and a
 	// second attempt would record it again.
