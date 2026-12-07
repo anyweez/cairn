@@ -13,3 +13,30 @@ require_docker() {
 	echo "skip: no Docker daemon, so $* cannot run here" >&2
 	exit 77
 }
+
+# tcp_connects HOST PORT [SECONDS] succeeds when something accepts a TCP
+# connection, and fails when the connection is refused or does not complete
+# within SECONDS (default 1).
+#
+# bash opens /dev/tcp as a builtin, but a connect that is not refused can block
+# indefinitely, so the attempt runs in a background subshell and this waits for
+# it only as long as it is allowed to take. `timeout` would bound it, but that
+# is a GNU/coreutils command macOS does not ship; the same restriction that
+# keeps flock out of lib-lock.sh applies here. Only bash, sleep and kill are
+# used, which both platforms ship.
+tcp_connects() {
+	local host=$1 port=$2 seconds=${3:-1} pid ticks=0 limit
+	limit=$((seconds * 10))
+	(exec 3<>"/dev/tcp/${host}/${port}") 2>/dev/null &
+	pid=$!
+	while kill -0 "$pid" 2>/dev/null; do
+		if [ "$ticks" -ge "$limit" ]; then
+			kill "$pid" 2>/dev/null || true
+			wait "$pid" 2>/dev/null || true
+			return 1
+		fi
+		sleep 0.1
+		ticks=$((ticks + 1))
+	done
+	wait "$pid"
+}
