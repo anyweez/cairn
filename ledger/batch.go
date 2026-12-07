@@ -96,9 +96,10 @@ func (e *batchError) Error() string { return fmt.Sprintf("statement %d: %v", e.i
 func (e *batchError) Unwrap() error { return e.err }
 
 // notSentError is a batch that failed before it was sent: pgx could not build
-// one of its statements, so no statement ran and nothing was recorded. It wraps
-// the error that says why, and tells a caller deciding whether to try again
-// that nothing in the batch can have taken effect.
+// one of its statements, or the ledger refused to queue one. No statement ran
+// and nothing was recorded. It wraps the error that says why, and tells a
+// caller deciding whether to try again that nothing in the batch can have taken
+// effect.
 type notSentError struct{ err error }
 
 func (e *notSentError) Error() string { return e.err.Error() }

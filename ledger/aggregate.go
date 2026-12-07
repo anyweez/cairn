@@ -425,7 +425,10 @@ func (a *Aggregate[S, M, R, Ev, Ef]) runGroup(ctx context.Context, stream Stream
 	// One snapshot and one write per view, of the state after every message:
 	// views replace a stream's rows from its whole state.
 	if err := a.queueSnapshot(&b, &at); err != nil {
-		return nil, Loaded[S]{}, Loaded[S]{}, err
+		// A state the ledger refuses to snapshot is refused while the batch is
+		// being built, before anything is sent, so the group can be narrowed
+		// by halving it rather than failing every message (see retryable).
+		return nil, Loaded[S]{}, Loaded[S]{}, &notSentError{err}
 	}
 	if cause != nil {
 		if err := a.queueViews(&b, viewAt, *cause); err != nil {
