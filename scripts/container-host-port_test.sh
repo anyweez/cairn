@@ -32,7 +32,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 assert_connects() {
   local port=$1 what=$2 _
   for _ in $(seq 1 60); do
-    if timeout 1 bash -c "echo > /dev/tcp/127.0.0.1/${port}" 2>/dev/null; then
+    if tcp_connects 127.0.0.1 "$port" 1; then
       return 0
     fi
     sleep 0.5

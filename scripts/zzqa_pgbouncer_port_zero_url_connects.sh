@@ -35,7 +35,7 @@ if [ "$printed_port" != "$actual_port" ]; then
   echo "FAIL: the printed URL says port ${printed_port}, but the container is on ${actual_port}" >&2
   exit 1
 fi
-if ! timeout 3 bash -c "echo > /dev/tcp/127.0.0.1/${printed_port}" 2>/dev/null; then
+if ! tcp_connects 127.0.0.1 "$printed_port" 3; then
   echo "FAIL: nothing is listening on the printed port ${printed_port}" >&2
   exit 1
 fi

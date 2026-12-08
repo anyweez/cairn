@@ -36,7 +36,7 @@ published=$(docker inspect -f \
   '{{(index (index .NetworkSettings.Ports "5432/tcp") 0).HostPort}}' "$name")
 echo "container publishes: 127.0.0.1:${published}"
 
-if timeout 3 bash -c "echo > /dev/tcp/127.0.0.1/$printed" 2>/dev/null; then
+if tcp_connects 127.0.0.1 "$printed" 3; then
   echo "OK: the printed URL accepts connections on port $printed"
   exit 0
 fi
