@@ -83,6 +83,39 @@ func TestMermaidStateLabelIsEscapedWithoutAStrayAmpersand(t *testing.T) {
 	}
 }
 
+// Two distinct states may render to the same text without an edge joining
+// them. Mermaid has one node per id, so sharing the label as an id still
+// merges them, and an edge into their shared destination looks like it comes
+// from one state. The exact diagram pins that each state gets its own node.
+type alikeLabelState int
+
+const (
+	alikePendingApproval alikeLabelState = 1
+	alikePendingReview   alikeLabelState = 2
+	alikeDone            alikeLabelState = 3
+)
+
+func (s alikeLabelState) String() string {
+	switch s {
+	case alikePendingApproval, alikePendingReview:
+		return "pending"
+	case alikeDone:
+		return "done"
+	}
+	return "unknown"
+}
+
+func TestMermaidKeepsAlikeLabelsOnSeparateNodes(t *testing.T) {
+	table := fsm.New(
+		fsm.Edge[alikeLabelState, string]{From: alikePendingApproval, On: "approve", To: alikeDone},
+		fsm.Edge[alikeLabelState, string]{From: alikePendingReview, On: "review", To: alikeDone},
+	)
+	want := "stateDiagram-v2\n    state \"pending\" as s0\n    pending --> done: approve\n    s0 --> done: review\n"
+	if got := table.Mermaid(); got != want {
+		t.Fatalf("Mermaid:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}
+
 func TestAmbiguousTablesPanic(t *testing.T) {
 	defer func() {
 		if recover() == nil {
