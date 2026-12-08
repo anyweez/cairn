@@ -208,7 +208,11 @@ func (x *extractor) varItems(d *ast.GenDecl, local map[string]string, idx *declI
 			}
 			kind := idx.specKind(pkgKey, local, vs.Type)
 			if kind == "" {
-				kind = idx.valueKind(pkgKey, local, value)
+				w := &declWalk{seen: map[string]bool{}}
+				kind = idx.valueKind(pkgKey, local, value, w)
+				if kind == "" && w.cycle {
+					items = append(items, fmt.Sprintf("declares var %s, whose initializer refers back to itself, so whether it declares a rule or table cannot be told", ident.Name))
+				}
 			}
 			switch kind {
 			case "rule":
@@ -347,6 +351,17 @@ type pkgDecls struct {
 	types   map[string]decl
 	funcs   map[string][]decl
 	methods map[string]map[string]decl // receiver type name -> method name
+}
+
+// declWalk is the set of declarations a value walk has entered, and whether a
+// declaration referred back to one already on that path. A constrained file is
+// read without a type checker, so its package-level declarations are the only
+// source of their own types: a var whose initializer calls a method on itself
+// (`var X = X.A()`) would follow the same declaration forever. The walk stops
+// at the repeat and the file is refused instead.
+type declWalk struct {
+	seen  map[string]bool
+	cycle bool
 }
 
 // decl is one package-level declaration, with the package and imports of the
@@ -645,12 +660,13 @@ func (i *declIndex) specKindIn(pkgKey string, local map[string]string, e ast.Exp
 // one, and "table" for a direct fsm.New call or a call whose declaration
 // returns an fsm.Table. "?" means the value reads through a generic helper's
 // type parameter that the call site does not fix, so the scan cannot tell what
-// it declares.
-func (i *declIndex) valueKind(pkgKey string, local map[string]string, e ast.Expr) string {
-	return i.valueKindAt(pkgKey, local, e, 0)
+// it declares. w records a declaration the walk came back to, which stops it
+// and refuses the file instead of following the one declaration forever.
+func (i *declIndex) valueKind(pkgKey string, local map[string]string, e ast.Expr, w *declWalk) string {
+	return i.valueKindAt(pkgKey, local, e, 0, w)
 }
 
-func (i *declIndex) valueKindAt(pkgKey string, local map[string]string, e ast.Expr, depth int) string {
+func (i *declIndex) valueKindAt(pkgKey string, local map[string]string, e ast.Expr, depth int, w *declWalk) string {
 	// A helper that calls itself through its result type would otherwise be
 	// followed forever; nothing this deep is a declaration the scan can state.
 	if depth > 32 {
@@ -663,11 +679,11 @@ func (i *declIndex) valueKindAt(pkgKey string, local map[string]string, e ast.Ex
 		if namedExpr(v.Fun, local, fsmPath, "New") {
 			return "table"
 		}
-		if d, ok := i.funcResult(pkgKey, local, v.Fun); ok {
+		if d, ok := i.funcResult(pkgKey, local, v.Fun, w); ok {
 			if kind := i.specKind(d.pkg, d.local, d.typ); kind != "" {
 				return kind
 			}
-			if kind, isParam := i.typeParamArgKind(pkgKey, local, d, v, depth); isParam {
+			if kind, isParam := i.typeParamArgKind(pkgKey, local, d, v, depth, w); isParam {
 				return kind
 			}
 		}
@@ -685,7 +701,7 @@ func (i *declIndex) valueKindAt(pkgKey string, local map[string]string, e ast.Ex
 // parameter's position is the value the manifest would record. It reports
 // whether the result was a type parameter at all; a parameter no argument
 // position fixes is "?" rather than a silent "declares nothing".
-func (i *declIndex) typeParamArgKind(pkgKey string, local map[string]string, d decl, call *ast.CallExpr, depth int) (string, bool) {
+func (i *declIndex) typeParamArgKind(pkgKey string, local map[string]string, d decl, call *ast.CallExpr, depth int, w *declWalk) (string, bool) {
 	name := typeParamIdent(d.typ)
 	if name == "" || !d.typeParams[name] {
 		return "", false
@@ -698,7 +714,7 @@ func (i *declIndex) typeParamArgKind(pkgKey string, local map[string]string, d d
 			break
 		}
 		if typeParamIdent(typ) == name {
-			return i.valueKindAt(pkgKey, local, call.Args[n], depth+1), true
+			return i.valueKindAt(pkgKey, local, call.Args[n], depth+1, w), true
 		}
 	}
 	return "?", true
@@ -784,7 +800,7 @@ func (i *declIndex) specDeclaration(decls []decl) decl {
 // funcResult returns the declaration of the function or method a call names.
 // A method is followed through its receiver's type, so a rule a helper method
 // builds is classified like one a package-level function builds.
-func (i *declIndex) funcResult(pkgKey string, local map[string]string, fun ast.Expr) (decl, bool) {
+func (i *declIndex) funcResult(pkgKey string, local map[string]string, fun ast.Expr, w *declWalk) (decl, bool) {
 	fun = unwrapInstantiation(fun)
 	if key, name, ok := i.resolveName(pkgKey, local, fun); ok {
 		if pkg := i.pkgs[key]; pkg != nil {
@@ -801,7 +817,7 @@ func (i *declIndex) funcResult(pkgKey string, local map[string]string, fun ast.E
 		// A package's function, already looked up above.
 		return decl{}, false
 	}
-	key, name, ok := i.receiverType(pkgKey, local, sel.X)
+	key, name, ok := i.receiverType(pkgKey, local, sel.X, w)
 	if !ok {
 		return decl{}, false
 	}
@@ -816,10 +832,10 @@ func (i *declIndex) funcResult(pkgKey string, local map[string]string, fun ast.E
 // receiverType names the type a method selector's receiver has: a package-level
 // var's declared type, a call's result type, a composite literal's type, or a
 // type name written for a method expression.
-func (i *declIndex) receiverType(pkgKey string, local map[string]string, e ast.Expr) (string, string, bool) {
+func (i *declIndex) receiverType(pkgKey string, local map[string]string, e ast.Expr, w *declWalk) (string, string, bool) {
 	switch v := e.(type) {
 	case *ast.CallExpr:
-		d, ok := i.funcResult(pkgKey, local, v.Fun)
+		d, ok := i.funcResult(pkgKey, local, v.Fun, w)
 		if !ok {
 			return "", "", false
 		}
@@ -840,9 +856,15 @@ func (i *declIndex) receiverType(pkgKey string, local map[string]string, e ast.E
 			return i.namedType(d.pkg, d.local, d.typ)
 		}
 		// A var written without a type takes it from its initializer.
+		marked := key + " " + name
+		if w.seen[marked] {
+			w.cycle = true
+			return "", "", false
+		}
+		w.seen[marked] = true
 		switch v := d.value.(type) {
 		case *ast.CallExpr:
-			return i.receiverType(d.pkg, d.local, v)
+			return i.receiverType(d.pkg, d.local, v, w)
 		case *ast.CompositeLit:
 			return i.namedType(d.pkg, d.local, v.Type)
 		}

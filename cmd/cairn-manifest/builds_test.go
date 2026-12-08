@@ -890,7 +890,7 @@ var OtherRule = base.MakeRule()
 		t.Fatal("the module has no helper call to read")
 	}
 	otherKey := packageKey(files[1], trees[files[1]])
-	d, ok := idx.funcResult(otherKey, localImports(trees[files[1]]), call.Fun)
+	d, ok := idx.funcResult(otherKey, localImports(trees[files[1]]), call.Fun, &declWalk{seen: map[string]bool{}})
 	if !ok {
 		t.Fatal("the helper call did not resolve to its declaration")
 	}
@@ -1035,6 +1035,43 @@ var DotRule = MakeRule()
 	}
 	if msgs[0] != msgs[1] {
 		t.Errorf("the same tree is refused differently on each host:\n%s\n---\n%s", msgs[0], msgs[1])
+	}
+}
+
+// A constrained file is read without a type checker, so a package-level var can
+// take its type from an initializer that calls a method on itself. The checker
+// rejects that initialization cycle in an ordinary load; the constrained scan
+// must refuse the file rather than follow the one declaration forever.
+func TestAnInitializationCycleInAConstrainedVarIsRefused(t *testing.T) {
+	dir := writeModule(t, `module example.com/cyclic
+
+go 1.26.0
+`, map[string]string{
+		"base.go": `package cyclic
+
+type T struct{}
+`,
+		"tagged.go": `//go:build cairnqa
+
+package cyclic
+
+func (t T) A() T { return t }
+
+var X = X.A()
+`,
+	})
+
+	m, err := Extract(dir, "./...")
+	if err == nil {
+		t.Fatal("a constrained var whose initializer calls a method on itself was read instead of refused")
+	}
+	if m != nil {
+		t.Error("a refused extraction returned a manifest")
+	}
+	for _, want := range []string{"tagged.go", "//go:build cairnqa", "X"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not name %q: %v", want, err)
+		}
 	}
 }
 
