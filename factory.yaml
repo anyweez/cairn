@@ -13,6 +13,10 @@ version: 1
 # and the factory puts the repository in no other product.
 slug: cairn
 
+# The mark the review surface's product switcher draws for this repository: the
+# stacked-stone tile from the README's logo, on its own rounded background.
+logo: docs/assets/cairn-mark.svg
+
 # The image a run works in: what the gate needs, and nothing of the factory's —
 # the factory injects its harness, including a Docker CLI, beside it at
 # /factory. The official Go image as it is: the gate is gofmt, vet, `go test
