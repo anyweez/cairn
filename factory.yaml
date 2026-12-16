@@ -77,6 +77,14 @@ gate:
     PR-only checks (commit messages, stored types against the base branch) are
     not in it. Under a minute with a warm module cache
 
+# The workflows whose newest run on main says whether it is green. While one
+# has failed, the factory starts no new work here: every run seeded on a red
+# main fails its gate whatever it does. It resumes by itself once a later run
+# passes.
+ci:
+  workflows:
+    - CI
+
 # The ledger's Postgres. test-postgres.sh reuses a running container, so `up`
 # is safe to call again, and check.sh reuses the same one rather than starting
 # a second.
